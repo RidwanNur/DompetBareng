@@ -396,7 +396,7 @@ async function handleInput(
       });
       stage = "normalize_drafts";
       drafts = predictions.map(({ transaction_date: extractedDate, ...draft }) => {
-        if (draft.type === "transfer" && !hasTelegramTransferWallets(parsedText, draft.from_wallet, draft.to_wallet)) {
+        if (draft.type === "transfer" && !hasTelegramTransferWallets(parsedText, draft.from_wallet, draft.to_wallet, predictions.length === 1)) {
           throw new InvalidTelegramTransferError();
         }
         const explicitDate = explicitDates.find((date) => date === extractedDate) ?? explicitDates[0];

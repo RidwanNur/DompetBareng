@@ -1,12 +1,14 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
 import { subscribeToWorkspaceRefresh, transactionRefreshChannel } from "@/lib/transaction-refresh";
+import { ExcelExportButton } from "./excel-export-button";
 import styles from "./report.module.css";
 
 export function ReportControls({ month, workspaceId }: { month: string; workspaceId?: string }) {
   const router = useRouter();
+  const [selectedMonth, setSelectedMonth] = useState(month);
   const [pending, navigate] = useTransition();
 
   useEffect(() => {
@@ -35,14 +37,18 @@ export function ReportControls({ month, workspaceId }: { month: string; workspac
   }, [router, workspaceId]);
 
   return (
-    <label className={styles.period}>
-      Bulan
-      <input key={month} name="month" type="month" defaultValue={month} aria-busy={pending} onChange={(event) => {
-        const selected = event.target.value;
-        if (/^(?!0000)[0-9]{4}-(0[1-9]|1[0-2])$/.test(selected)) {
-          navigate(() => router.replace("/laporan?month=" + selected, { scroll: false }));
-        }
-      }} />
-    </label>
+    <div className={styles.headerControls}>
+      <label className={styles.period}>
+        Bulan
+        <input name="month" type="month" value={selectedMonth} aria-busy={pending} onChange={(event) => {
+          const selected = event.target.value;
+          setSelectedMonth(selected);
+          if (/^(?!0000)[0-9]{4}-(0[1-9]|1[0-2])$/.test(selected)) {
+            navigate(() => router.replace("/laporan?month=" + selected, { scroll: false }));
+          }
+        }} />
+      </label>
+      <ExcelExportButton workspaceId={workspaceId} month={month} disabled={pending || selectedMonth !== month} />
+    </div>
   );
 }

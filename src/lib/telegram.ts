@@ -220,10 +220,19 @@ export function expectsTelegramTransfer(text: string | undefined) {
   return walletDestination.test(text) || incompleteWalletTransfer.test(text);
 }
 
-export function hasTelegramTransferWallets(text: string | undefined, from: WalletType, to: WalletType) {
+function mentionsTransferDirection(text: string, from: WalletType, to: WalletType) {
+  const source = transferWalletTerms[from];
+  const destination = transferWalletTerms[to];
+  const forward = String.raw`\b${source}\b\s*(?:ke\b|→)\s*${destination}\b`;
+  const withdrawalOrTopup = String.raw`\b(?:tarik|top\s*up)\s+(?:saldo\s+)?${destination}\b[^\r\n;]*?\bdari\s+${source}\b`;
+  return new RegExp(forward + "|" + withdrawalOrTopup, "i").test(text);
+}
+
+export function hasTelegramTransferWallets(text: string | undefined, from: WalletType, to: WalletType, checkDirection: boolean) {
   if (!text) return false;
   const mentioned = (wallet: WalletType) => new RegExp(String.raw`\b${transferWalletTerms[wallet]}\b`, "i").test(text);
-  return mentioned(from) && mentioned(to);
+  if (!mentioned(from) || !mentioned(to)) return false;
+  return !checkDirection || !mentionsTransferDirection(text, to, from) || mentionsTransferDirection(text, from, to);
 }
 
 function imageFileId(file: unknown) {

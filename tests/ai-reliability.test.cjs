@@ -395,6 +395,52 @@ test("Telegram logs the failure stage and provider code without leaking credenti
   assert.doesNotMatch(JSON.stringify(warnings.mock.calls), new RegExp(`${apiKey}|${secret}|https://example.test`));
 });
 
+test("Telegram acknowledges group and mismatched private updates without calling a service", async () => {
+  const actor = { id: userId, is_bot: false };
+  const groups = [
+    { message: { message_id: 100, date: 1_795_727_600, from: actor, chat: { id: userId, type: "supergroup" }, text: "/laporan" } },
+    { message: { message_id: 101, date: 1_795_727_600, from: actor, chat: { id: userId + 1, type: "private" }, text: "Kopi 15rb" } },
+    { callback_query: { id: "other-private-chat", data: `template:${claimToken}`, from: actor,
+      message: { message_id: 102, chat: { id: userId + 1, type: "private" } } } },
+  ];
+  for (const event of groups) {
+    const response = await webhook(telegramUpdate(event));
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "");
+  }
+  assert.deepEqual(rpcCalls, []);
+  assert.deepEqual(providerCalls, []);
+});
+
+test("Telegram acknowledges Gemini validation and timeout/rate-limit errors and releases only the active claim", async (t) => {
+  t.mock.method(console, "info", () => {});
+  const warnings = t.mock.method(console, "warn", () => {});
+  rpc = (_role, name, args) => {
+    if (name === "begin_telegram_input_in_workspace") return { status: "ready", claim_token: claimToken };
+    assert.equal(name, "release_telegram_input");
+    assert.equal(args.p_claim_token, claimToken);
+    return null;
+  };
+  provider = () => [{ ...draft[0], amount: 15_000 }];
+  const invalid = await webhook(telegramRequest(103, "Kopi 15rb"));
+  assert.equal(invalid.status, 200);
+  assert.match((await invalid.json()).text, /^Permintaan belum dapat diproses/);
+  assert.equal(warnings.mock.calls.at(-1).arguments[1].errorCode, "GEMINI_TRANSACTION_OUTPUT_INVALID");
+
+  provider = (model) => {
+    if (model === "fixture-fast") throw new DOMException("fixture timeout", "TimeoutError");
+    return 429;
+  };
+  const unavailable = await webhook(telegramRequest(104, "Kopi 15rb"));
+  assert.equal(unavailable.status, 200);
+  assert.match((await unavailable.json()).text, /^Layanan AI sedang sibuk/);
+  assert.deepEqual(providerCalls, ["fixture-fast", "fixture-fast", "fixture-backup"]);
+  assert.deepEqual(rpcCalls.filter(({ name }) => name === "release_telegram_input")
+    .map(({ args }) => args.p_telegram_message_id), [103, 104]);
+  assert.equal(warnings.mock.calls.at(-1).arguments[1].errorCode, "GEMINI_HTTP_429");
+  assert.doesNotMatch(JSON.stringify(warnings.mock.calls), /fixture timeout|fixture-gemini-key/);
+});
+
 test("Telegram saves internal transfers with both wallets and asks for incomplete or identical wallets", async (t) => {
   t.mock.method(console, "info", () => {});
   const destination = "90000000-0000-0000-0000-000000000004";
@@ -409,7 +455,13 @@ test("Telegram saves internal transfers with both wallets and asks for incomplet
     ["topup ewallet 500rb", [{ ...transfer, to_wallet: "ewallet" }]],
     ["pindah 200rb bank ke bank", [{ ...transfer, from_wallet: "bank", to_wallet: "bank" }]],
     ["pindah 200rb bank ke", [{ ...transfer, to_wallet: undefined }]],
+    ["tarik tunai 700rb dari bank", [{ ...transfer, amount: "700000", from_wallet: "cash", to_wallet: "bank" }]],
+    ["pindah 250rb bank ke tunai", [{ ...transfer, amount: "250000", from_wallet: "cash", to_wallet: "bank" }]],
   ]);
+  const invalidExamples = [
+    "tarik tunai 500rb", "topup ewallet 500rb", "pindah 200rb bank ke bank", "pindah 200rb bank ke",
+    "tarik tunai 700rb dari bank", "pindah 250rb bank ke tunai",
+  ];
   provider = (_model, body) => {
     const { pesan } = JSON.parse(body.contents[0].parts[0].text);
     const schema = body.generationConfig.responseJsonSchema;
@@ -424,7 +476,7 @@ test("Telegram saves internal transfers with both wallets and asks for incomplet
     if (name === "begin_telegram_input_in_workspace") return { status: "ready", claim_token: claimToken };
     assert.equal(name, "finish_telegram_input");
     const [entry] = args.p_transactions;
-    if (["tarik tunai 500rb", "topup ewallet 500rb", "pindah 200rb bank ke bank", "pindah 200rb bank ke"].includes(args.p_raw_input)) {
+    if (invalidExamples.includes(args.p_raw_input)) {
       assert.equal(entry, undefined);
       return { status: "empty", transactions: [] };
     }
@@ -453,12 +505,12 @@ test("Telegram saves internal transfers with both wallets and asks for incomplet
   }
   const ordinary = await webhook(telegramRequest(33, "transfer ke mama 500rb bank"));
   assert.match((await ordinary.json()).text, /Transfer ke mama - -Rp500\.000/);
-  for (const [id, text] of [[34, "tarik tunai 500rb"], [35, "pindah 200rb bank ke bank"], [36, "pindah 200rb bank ke"], [41, "topup ewallet 500rb"]]) {
-    const response = await webhook(telegramRequest(id, text));
+  for (const [index, text] of invalidExamples.entries()) {
+    const response = await webhook(telegramRequest(110 + index, text));
     assert.equal(response.status, 200);
     assert.match((await response.json()).text, /dua dompet yang berbeda.*tarik tunai 500rb dari bank/);
   }
-  assert.equal(providerCalls.length, 9);
+  assert.equal(providerCalls.length, 5 + invalidExamples.length);
   assert(!rpcCalls.some(({ name }) => name === "release_telegram_input"));
 });
 

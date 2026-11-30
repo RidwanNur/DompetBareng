@@ -39,7 +39,7 @@ export default async function ReportsPage({ searchParams }: { searchParams: Prom
             <h1>Laporan Bulanan</h1>
             {data && <p className={styles.muted}>{data.workspaceName}</p>}
           </div>
-          <ReportControls month={month} workspaceId={data?.report.workspace_id} />
+          <ReportControls key={`${data?.report.workspace_id}/${month}`} month={month} workspaceId={data?.report.workspace_id} />
         </header>
         {data ? (
           <>
