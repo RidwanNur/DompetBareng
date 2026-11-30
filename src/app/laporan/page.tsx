@@ -5,17 +5,21 @@ import { ReportControls } from "@/components/reports/report-controls";
 import styles from "@/components/reports/report.module.css";
 import { getCurrentUser } from "@/lib/auth";
 import { getCurrentJakartaMonth, getMonthlyReportPageData } from "@/lib/monthly-report";
+import { getWorkspacePresets } from "@/lib/workspace-presets";
 import { getWorkspaceState } from "@/lib/workspaces";
 
 export const dynamic = "force-dynamic";
 
 async function readReport(month: string) {
   const spaces = await getWorkspaceState();
-  const data = await getMonthlyReportPageData(spaces.active_workspace_id, month);
+  const [data, presets] = await Promise.all([
+    getMonthlyReportPageData(spaces.active_workspace_id, month),
+    getWorkspacePresets(spaces.active_workspace_id).catch(() => null),
+  ]);
   const { household } = spaces;
   const sharedRoom = household !== null && household.id === data.report.workspace_id;
   const workspaceName = sharedRoom ? household.name : spaces.personal.name;
-  return { ...data, workspaceName, sharedRoom };
+  return { ...data, workspaceName, sharedRoom, budgets: presets?.budgets ?? null };
 }
 
 export default async function ReportsPage({ searchParams }: { searchParams: Promise<{ month?: string | string[] }> }) {
@@ -42,7 +46,7 @@ export default async function ReportsPage({ searchParams }: { searchParams: Prom
             <MonthlySummary report={data.report} details={data.details} />
             <div className={styles.details}>
               <div className={styles.detailColumn}>
-                <CategoryChart details={data.details} />
+                <CategoryChart details={data.details} budgets={data.budgets} />
                 <LargestExpenses expenses={data.details.largest_expenses} sharedRoom={data.sharedRoom} />
               </div>
               <div className={styles.detailColumn}>

@@ -3,12 +3,22 @@
 import { Camera, ScanLine, X } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { signalTransactionRefresh } from "@/lib/transaction-refresh";
+import type { TransactionTemplate } from "@/lib/workspace-presets-types";
 import { ManualInput, type ManualTransactionInput } from "./manual-input";
 import { prepareReceipt } from "./prepare-receipt";
+import { QuickTemplates } from "./quick-templates";
+import { TransferInput, type TransferInputData } from "./transfer-input";
 import styles from "./quick-input.module.css";
 
 type InputAttempt = { workspaceId: string; id: string; input: string | File };
-type EntryInput = { text: string } | { manual: ManualTransactionInput } | File;
+type EntryInput = { text: string } | { manual: ManualTransactionInput } | ({ mode: "transfer" } & TransferInputData) | File;
+const manualModes = [
+  { value: "expense", label: "Pengeluaran" },
+  { value: "income", label: "Pemasukan" },
+  { value: "transfer", label: "Transfer" },
+] as const;
+type InputMode = "ai" | (typeof manualModes)[number]["value"];
 export type ShareResult = "success" | "invalid" | "failed" | "limited";
 
 const savedMessage = "Transaksi berhasil disimpan";
@@ -40,7 +50,8 @@ export function QuickInput({
   const [text, setText] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
-  const [manual, setManual] = useState(shared === "limited");
+  const [mode, setMode] = useState<InputMode>(shared === "limited" ? "expense" : "ai");
+  const [preset, setPreset] = useState<{ template: TransactionTemplate; revision: number } | null>(null);
   const [quotaBlocked, setQuotaBlocked] = useState(false);
   const [receipt, setReceipt] = useState<File | null>(null);
   const [notice, setNotice] = useState(shared === "success" ? savedMessage : shared ? shareErrors[shared] : "");
@@ -57,12 +68,22 @@ export function QuickInput({
     setSpace({ id: workspaceId, name: workspaceName });
     setError("");
     setNotice("");
+    setPreset(null);
     dialog.current?.showModal();
     setIsOpen(true);
   }
 
-  function switchMode() {
-    setManual((current) => !current);
+  function switchMode(next: InputMode) {
+    if (next === mode) return;
+    setMode(next);
+    setPreset(null);
+    setError("");
+    clearReceipt();
+  }
+
+  function pickTemplate(template: TransactionTemplate) {
+    setMode(template.type);
+    setPreset((current) => ({ template, revision: (current?.revision ?? 0) + 1 }));
     setError("");
     clearReceipt();
   }
@@ -119,6 +140,7 @@ export function QuickInput({
       setNotice(savedMessage);
       dialog.current?.close();
       router.refresh();
+      signalTransactionRefresh();
     } catch {
       setError("Transaksi belum bisa disimpan. Coba lagi.");
     } finally {
@@ -174,10 +196,28 @@ export function QuickInput({
             <X size={22} aria-hidden="true" />
           </button>
         </div>
-        {isOpen && manual && (
-          <ManualInput key={space.id} workspaceId={space.id} pending={pending} onSave={(input) => void save({ manual: input })} />
+        {isOpen && mode !== "transfer" && <QuickTemplates key={space.id} workspaceId={space.id} pending={pending} onPick={pickTemplate} />}
+        <div className={styles.entryModes} role="group" aria-label="Jenis pencatatan manual">
+          {manualModes.map(({ value, label }) => (
+            <button key={value} className={styles.secondary} type="button" aria-pressed={mode === value} onClick={() => switchMode(value)} disabled={pending}>
+              {label}
+            </button>
+          ))}
+        </div>
+        {isOpen && (mode === "income" || mode === "expense") && (
+          <ManualInput
+            key={`${space.id}:${mode}:${preset?.revision ?? 0}`}
+            workspaceId={space.id}
+            type={mode}
+            template={preset?.template}
+            pending={pending}
+            onSave={(input) => void save({ manual: input })}
+          />
         )}
-        <div className={styles.automatic} hidden={manual}>
+        {isOpen && mode === "transfer" && (
+          <TransferInput key={space.id} workspaceId={space.id} pending={pending} onSave={(input) => void save({ mode: "transfer", ...input })} />
+        )}
+        <div className={styles.automatic} hidden={mode !== "ai"}>
           <form className={styles.form} onSubmit={submitText} aria-busy={pending}>
             <label className={styles.field}>
               Teks transaksi
@@ -211,8 +251,8 @@ export function QuickInput({
             {receipt && !quotaBlocked && <button type="button" className={styles.secondary} onClick={() => void save(receipt)} disabled={pending}>Coba Lagi</button>}
           </div>
         )}
-        <button type="button" className={styles.modeSwitch} onClick={switchMode} disabled={pending}>
-          {manual ? "Gunakan Teks atau Foto" : "Catat Manual"}
+        <button type="button" className={styles.modeSwitch} onClick={() => switchMode(mode === "ai" ? "expense" : "ai")} disabled={pending}>
+          {mode === "ai" ? "Catat Manual" : "Gunakan Teks atau Foto"}
         </button>
       </dialog>
     </div>

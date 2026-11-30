@@ -30,7 +30,7 @@ function validCategory<T extends string>(value: unknown, categories: readonly T[
   return categories.some((category) => category === value);
 }
 
-function readTransaction(value: unknown): DashboardTransaction {
+export function readLedgerEntry(value: unknown): DashboardTransaction {
   if (!isObject(value)) throw new Error(unreadableSummary);
 
   const { id, item, amount, type, category, occurred_at, recorded_by, wallet_name } = value;
@@ -44,14 +44,23 @@ function readTransaction(value: unknown): DashboardTransaction {
     occurred_at !== occurred_at.trim() ||
     !timestampPattern.test(occurred_at) ||
     !Number.isFinite(Date.parse(occurred_at)) ||
-    (recorded_by !== "self" && recorded_by !== "partner") ||
-    typeof wallet_name !== "string" ||
-    !wallet_name.trim()
+    (recorded_by !== "self" && recorded_by !== "partner")
   ) {
     throw new Error(unreadableSummary);
   }
 
-  const transaction = { id, item, amount, occurred_at, recorded_by, wallet_name } as const;
+  const entry = { id, item, amount, occurred_at, recorded_by } as const;
+  if (type === "transfer" && category === "Transfer") {
+    const { from_wallet_id, to_wallet_id, from_wallet_name, to_wallet_name } = value;
+    if (
+      !isUuid(from_wallet_id) || !isUuid(to_wallet_id) || from_wallet_id === to_wallet_id ||
+      typeof from_wallet_name !== "string" || !from_wallet_name.trim() ||
+      typeof to_wallet_name !== "string" || !to_wallet_name.trim()
+    ) throw new Error(unreadableSummary);
+    return { ...entry, type, category, from_wallet_id, to_wallet_id, from_wallet_name, to_wallet_name };
+  }
+  if (typeof wallet_name !== "string" || !wallet_name.trim()) throw new Error(unreadableSummary);
+  const transaction = { ...entry, wallet_name };
   if (type === "income" && validCategory(category, INCOME_CATEGORIES)) {
     return { ...transaction, type, category };
   }
@@ -64,19 +73,24 @@ function readTransaction(value: unknown): DashboardTransaction {
 function readSummary(value: unknown, workspaceId: string): DashboardSummary {
   if (!isObject(value)) throw new Error(unreadableSummary);
 
-  const { workspace_id, total_balance, total_income, total_expense, transactions } = value;
+  const { workspace_id, total_balance, total_income, total_expense, transactions, wallet_balances = [] } = value;
   if (
     workspace_id !== workspaceId ||
     !isRupiah(total_balance) ||
     !isNonnegativeRupiah(total_income) ||
     !isNonnegativeRupiah(total_expense) ||
-    !Array.isArray(transactions) ||
+    !Array.isArray(transactions) || !Array.isArray(wallet_balances) ||
     transactions.length > latestTransactionLimit
   ) {
     throw new Error(unreadableSummary);
   }
 
-  const recent = transactions.map(readTransaction);
+  const recent = transactions.map(readLedgerEntry);
+  const balances = wallet_balances.map((wallet: unknown) => {
+    if (!isObject(wallet) || !isUuid(wallet.wallet_id) || typeof wallet.wallet_name !== "string" ||
+        !wallet.wallet_name.trim() || !isRupiah(wallet.balance)) throw new Error(unreadableSummary);
+    return { wallet_id: wallet.wallet_id, wallet_name: wallet.wallet_name, balance: wallet.balance };
+  });
   const idSet = new Set<string>();
   let mostRecentAt = Infinity;
   for (const transaction of recent) {
@@ -94,6 +108,7 @@ function readSummary(value: unknown, workspaceId: string): DashboardSummary {
     total_balance,
     total_income,
     total_expense,
+    wallet_balances: balances,
     transactions: recent,
   };
 }

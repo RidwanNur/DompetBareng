@@ -2,6 +2,7 @@ import "server-only";
 
 import { revalidatePath } from "next/cache";
 import { getAppOrigin, getCurrentUser, isSupabaseConfigured } from "@/lib/auth";
+import { readLedgerEntry } from "@/lib/dashboard";
 import { historyCategories, historyFilterNames, isHistoryMonth, isHistoryType } from "@/lib/history-filters";
 import { createClient } from "@/lib/supabase/server";
 import { moveTransaction } from "@/lib/transaction-move";
@@ -127,18 +128,11 @@ function readWallet(value: unknown): TransactionHistory["wallets"][number] {
 }
 
 function readTransaction(value: unknown): HistoryTransaction {
-  if (!isRecord(value)) throw new HistoryError(503, unavailable);
-  const { id, item, amount, occurred_at, recorded_by, wallet_id, wallet_name } = value;
-  const flow = readCashFlow(value);
-  if (
-    !isUuid(id) || typeof item !== "string" || !item.trim() || !isAmount(amount) ||
-    !isTimestamp(occurred_at) || (recorded_by !== "self" && recorded_by !== "partner") ||
-    !isUuid(wallet_id) || typeof wallet_name !== "string" || !wallet_name.trim() || !flow
-  ) {
-    throw new HistoryError(503, unavailable);
-  }
-
-  return { id, item, amount, occurred_at, recorded_by, wallet_id, wallet_name, ...flow };
+  const entry = readLedgerEntry(value);
+  if (!isAmount(entry.amount) || !isTimestamp(entry.occurred_at)) throw new HistoryError(503, unavailable);
+  if (entry.type === "transfer") return entry;
+  if (!isRecord(value) || !isUuid(value.wallet_id)) throw new HistoryError(503, unavailable);
+  return { ...entry, wallet_id: value.wallet_id };
 }
 
 function readHistory(value: unknown, workspaceId: string): TransactionHistory {
@@ -318,7 +312,14 @@ export async function changeHistoryTransaction(request: Request, transactionId: 
   const { data, workspaceId } = await readMutation(request);
   const args = { p_workspace_id: workspaceId, p_transaction_id: transactionId.toLowerCase() };
   let movedTo: WorkspaceType | undefined;
-  if (action === "update" && Object.hasOwn(data, "target_workspace_id")) {
+  if (action === "delete" && data.type === "transfer") {
+    const supabase = await createClient();
+    const result = await supabase.rpc("delete_history_transfer", {
+      p_workspace_id: workspaceId, p_transfer_id: args.p_transaction_id,
+    });
+    if (result.error) throw new HistoryError(503, "Transfer belum bisa dihapus. Coba lagi.");
+    if (result.data !== "deleted") throw new HistoryError(404, "Transfer tidak ditemukan atau tidak dapat dihapus.");
+  } else if (action === "update" && Object.hasOwn(data, "target_workspace_id")) {
     movedTo = await moveHistoryTransaction(data, args.p_transaction_id, workspaceId);
   } else {
     await mutateWithinWorkspace(data, args, action);

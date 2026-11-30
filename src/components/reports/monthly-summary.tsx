@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { DashboardAmount } from "@/components/dashboard/amount";
 import { formatRupiah } from "@/lib/format";
+import type { CategoryBudget } from "@/lib/workspace-presets-types";
 import type { MonthlyReport, MonthlyReportDetails, Rupiah } from "@/types/database";
 import styles from "./report.module.css";
 
@@ -71,35 +72,65 @@ export function MonthlySummary({ report, details }: { report: MonthlyReport; det
   );
 }
 
-export function CategoryChart({ details }: { details: MonthlyReportDetails }) {
+function budgetProgress(total: Rupiah, monthlyLimit: string) {
+  const basisPoints = BigInt(total) * 10_000n / BigInt(monthlyLimit);
+  const state = basisPoints >= 10_000n ? "negative" : basisPoints >= 7_500n ? "warning" : "positive";
+  const fraction = String(basisPoints % 100n).padStart(2, "0").replace(/0+$/, "");
+  return {
+    state,
+    percent: number.format(basisPoints / 100n) + (fraction ? "," + fraction : "") + "%",
+    width: basisPoints >= 10_000n ? "100%" : `${Number(basisPoints) / 100}%`,
+  };
+}
+
+export function CategoryChart({ details, budgets }: { details: MonthlyReportDetails; budgets: CategoryBudget[] | null }) {
   const groups = [
     { type: "expense", label: "Pengeluaran" },
     { type: "income", label: "Pemasukan" },
   ] as const;
+  const limits = new Map(budgets?.map(({ category, monthly_limit }) => [category, monthly_limit]));
+  const budgetOnly = (budgets ?? []).filter(({ category }) =>
+    !details.category_stats.some((entry) => entry.type === "expense" && entry.category === category));
 
   return (
     <section id="monthly-category-chart" className={styles.panel} aria-labelledby="category-chart-title" data-reveal data-lift>
-      <h2 id="category-chart-title">Grafik Kategori</h2>
+      <div className={styles.categoryHeading}>
+        <h2 id="category-chart-title">Grafik Kategori</h2>
+        <Link className={styles.budgetLink} href="/ruang#batas-anggaran">Atur Anggaran</Link>
+      </div>
       {groups.map(({ type, label }) => {
         const entries = details.category_stats.filter((entry) => entry.type === type);
+        if (type === "expense") {
+          for (const { category } of budgetOnly) entries.push({ type, category, total: "0", transaction_count: 0, percent: "0" });
+        }
         return (
           <div key={type} className={styles.chartGroup}>
             <h3>{label}</h3>
+            {type === "expense" && budgets === null && <p className={styles.muted}>Batas anggaran belum bisa dimuat.</p>}
             {entries.length ? (
               <ul className={styles.bars}>
                 {entries.map((entry) => {
                   const filters = new URLSearchParams({ month: details.month, type, category: entry.category });
+                  const limit = entry.type === "expense" ? limits.get(entry.category) : undefined;
+                  const progress = limit ? budgetProgress(entry.total, limit) : null;
+                  const count = number.format(entry.transaction_count) + " transaksi";
                   return (
-                    <li key={entry.category}>
+                    <li key={entry.category} data-budget-state={progress?.state}>
                       <Link className={styles.categoryLink} href={`/riwayat?${filters}`}>
                         <div className={styles.categoryDetails}>
                           <div className={styles.barLabel}>
                             <span>{entry.category}</span>
-                            <DashboardAmount className={styles.barAmount} value={entry.total} />
+                            {progress?.state === "negative" && <span className={styles.budgetBadge}>Melebihi batas</span>}
+                            {!progress && <DashboardAmount className={styles.barAmount} value={entry.total} />}
                           </div>
-                          <p className={styles.categoryStats}>{entry.percent.replace(".", ",")}% · {number.format(entry.transaction_count)} transaksi</p>
+                          {progress && limit ? (
+                            <p className={styles.categoryStats}>
+                              <span className={styles.budgetAmounts}>{compactRupiah(entry.total)} / {compactRupiah(BigInt(limit))}</span>
+                              {` · ${progress.percent} · ${count}`}
+                            </p>
+                          ) : <p className={styles.categoryStats}>{entry.percent.replace(".", ",")}% · {count}</p>}
                           <div className={styles.track} aria-hidden="true">
-                            <span data-direction={type} style={{ inlineSize: entry.percent + "%" }} />
+                            <span data-direction={type} data-budget-tone={progress?.state} style={{ inlineSize: progress?.width ?? entry.percent + "%" }} />
                           </div>
                         </div>
                         <span className={styles.categoryArrow} aria-hidden="true">›</span>

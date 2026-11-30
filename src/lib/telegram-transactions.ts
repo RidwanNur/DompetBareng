@@ -1,5 +1,6 @@
 import "server-only";
 
+import type { TelegramTransferDraft } from "@/lib/gemini";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { TelegramCallError, telegramRpcError } from "@/lib/telegram-diagnostics";
 import { isUuid } from "@/lib/workspaces";
@@ -17,13 +18,12 @@ type InputClaim =
   | { status: "ready"; claim_token: string; existing?: TransactionDraft }
   | { status: "unlinked" | "duplicate" | "busy" | "rate_limited" | "not_found" | "workspace_unavailable" };
 
-export type TelegramTransactionDraft = TransactionDraft & { occurred_at?: string };
+export type TelegramTransactionDraft = (TransactionDraft | TelegramTransferDraft) & { occurred_at?: string };
 
-export type TransactionReceipt = {
+type TransactionReceiptDetails = {
   id: string;
   item: string;
   amount: Rupiah;
-  type: TransactionDraft["type"];
   occurred_at: string;
   category: string;
   workspace_id: string;
@@ -33,9 +33,20 @@ export type TransactionReceipt = {
   wallet_name: string;
   can_move: boolean;
 };
+export type TransactionReceipt = TransactionReceiptDetails & (
+  | { type: TransactionDraft["type"] }
+  | {
+    type: "transfer";
+    can_move: false;
+    from_wallet_id: string;
+    from_wallet_name: string;
+    to_wallet_id: string;
+    to_wallet_name: string;
+  }
+);
 
 type InputResult = {
-  status: "saved" | "edited" | "empty" | "obsolete" | "not_found";
+  status: "saved" | "edited" | "empty" | "obsolete" | "not_found" | "invalid_transfer";
   transactions: TransactionReceipt[];
 };
 
@@ -59,14 +70,13 @@ export async function beginTelegramInput(input: TelegramInput, dailyLimit: numbe
   throw new TelegramCallError("Respons klaim Telegram tidak valid.", "TELEGRAM_CLAIM_INVALID");
 }
 
-function isReceipt(value: unknown): value is TransactionReceipt {
+export function isTelegramTransactionReceipt(value: unknown): value is TransactionReceipt {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const receipt = value as Record<string, unknown>;
-  return (
+  const validDetails = (
     isUuid(receipt.id) &&
     typeof receipt.item === "string" &&
     typeof receipt.amount === "string" && /^[1-9][0-9]*$/.test(receipt.amount) &&
-    (receipt.type === "income" || receipt.type === "expense") &&
     typeof receipt.occurred_at === "string" && Number.isFinite(Date.parse(receipt.occurred_at)) &&
     typeof receipt.category === "string" &&
     isUuid(receipt.workspace_id) &&
@@ -76,6 +86,13 @@ function isReceipt(value: unknown): value is TransactionReceipt {
     typeof receipt.wallet_name === "string" &&
     typeof receipt.can_move === "boolean"
   );
+  if (!validDetails) return false;
+  if (receipt.type === "transfer") {
+    return receipt.can_move === false && isUuid(receipt.from_wallet_id) && isUuid(receipt.to_wallet_id) &&
+      receipt.from_wallet_id !== receipt.to_wallet_id && typeof receipt.from_wallet_name === "string" &&
+      typeof receipt.to_wallet_name === "string";
+  }
+  return receipt.type === "income" || receipt.type === "expense";
 }
 
 export async function finishTelegramInput(
@@ -94,12 +111,12 @@ export async function finishTelegramInput(
   });
   if (error) throw telegramRpcError("finish_telegram_input", error);
   if (
-    !["saved", "edited", "empty", "obsolete", "not_found"].includes(data?.status) ||
+    !["saved", "edited", "empty", "obsolete", "not_found", "invalid_transfer"].includes(data?.status) ||
     !Array.isArray(data.transactions)
   ) {
     throw new TelegramCallError("Status penyimpanan Telegram tidak valid.", "TELEGRAM_SAVE_RESULT_INVALID", "validate_receipt");
   }
-  if (!data.transactions.every(isReceipt)) {
+  if (!data.transactions.every(isTelegramTransactionReceipt)) {
     const missingMetadata = data.transactions.some((entry: unknown) => typeof entry === "object" && entry !== null &&
       (!("type" in entry) || !("occurred_at" in entry)));
     const detail = missingMetadata ? "Respons penyimpanan kehilangan tipe atau tanggal. Periksa migrasi tanggal dan tipe transaksi."
@@ -114,8 +131,9 @@ export async function getTelegramTransactionReceipts(userId: number, transaction
     p_telegram_user_id: userId,
     p_transaction_ids: transactionIds,
   });
-  if (error || !Array.isArray(data) || !data.every(isReceipt)) {
-    throw new Error("Ringkasan transaksi Telegram belum bisa dibaca.");
+  if (error) throw telegramRpcError("get_telegram_transaction_receipts", error);
+  if (!Array.isArray(data) || !data.every(isTelegramTransactionReceipt)) {
+    throw new TelegramCallError("Respons ringkasan Telegram tidak valid.", "TELEGRAM_RECEIPT_INVALID");
   }
   return data;
 }
@@ -129,7 +147,7 @@ export async function flipTelegramTransaction(
     p_target_type: targetType,
     p_operation_id: operationId,
   });
-  if (!error && (data?.status === "flipped" || data?.status === "already_flipped") && isReceipt(data.transaction)) {
+  if (!error && (data?.status === "flipped" || data?.status === "already_flipped") && isTelegramTransactionReceipt(data.transaction)) {
     return data.transaction;
   }
   if (!error && ["not_found", "invalid_input", "conflict"].includes(data?.status)) return null;
@@ -193,6 +211,7 @@ export async function deleteTelegramTransaction(userId: number, transactionId: s
     p_telegram_user_id: userId,
     p_transaction_id: transactionId,
   });
-  if (error || typeof data !== "boolean") throw new Error("Transaksi Telegram belum bisa dihapus.");
+  if (error) throw telegramRpcError("delete_telegram_transaction", error);
+  if (typeof data !== "boolean") throw new TelegramCallError("Respons penghapusan Telegram tidak valid.", "TELEGRAM_DELETE_INVALID");
   return data;
 }

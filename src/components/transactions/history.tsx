@@ -1,16 +1,23 @@
 "use client";
 
-import { ArrowDownLeft, ArrowUpRight, Search } from "lucide-react";
+import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Search, X } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { DashboardAmount } from "@/components/dashboard/amount";
 import { formatDate } from "@/lib/format";
-import { historyCategories, historyFilterNames, isHistoryType, readHistoryPageFilters, serializeHistoryFilters } from "@/lib/history-filters";
+import { historyCategories, historyFilterNames, readHistoryPageFilters, serializeHistoryFilters } from "@/lib/history-filters";
 import { signalTransactionRefresh, subscribeToWorkspaceRefresh } from "@/lib/transaction-refresh";
-import type { HistoryTransaction, TransactionHistory, TransactionHistoryFilters } from "@/types/database";
+import type { CashFlowHistoryTransaction, TransactionHistory, TransactionHistoryFilters } from "@/types/database";
 import { TransactionEditor } from "./transaction-editor";
+import { TransferDelete } from "./transfer-delete";
 import styles from "./history.module.css";
 
 const historyUnavailable = "Riwayat belum bisa dimuat. Coba lagi.";
+const typeChoices = [
+  { label: "Semua", type: undefined },
+  { label: "Pengeluaran", type: "expense" },
+  { label: "Pemasukan", type: "income" },
+  { label: "Transfer", type: "transfer" },
+] as const;
 
 async function fetchHistory(workspaceId: string, filters: TransactionHistoryFilters, signal: AbortSignal) {
   const params = new URLSearchParams({ workspace_id: workspaceId });
@@ -36,7 +43,8 @@ export function TransactionHistoryView({ initialHistory, initialFilters, sharedR
   const [paging, setPaging] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [editing, setEditing] = useState<HistoryTransaction | null>(null);
+  const [editing, setEditing] = useState<CashFlowHistoryTransaction | null>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   const filterRequest = useRef<AbortController | null>(null);
   const pageRequest = useRef<AbortController | null>(null);
   const filters = query ?? initialFilters;
@@ -170,28 +178,29 @@ export function TransactionHistoryView({ initialHistory, initialFilters, sharedR
   return (
     <>
       <section className={styles.filters} aria-label="Filter transaksi" data-reveal data-lift>
-        <label className={styles.search}>
-          <span className="sr-only">Cari transaksi</span>
+        <div className={styles.search}>
+          <label className="sr-only" htmlFor="history-search">Cari transaksi</label>
           <Search size={19} aria-hidden="true" />
-          <input name="search" type="search" value={filters.search ?? ""} maxLength={120} placeholder="Cari transaksi..." onChange={(event) => applyFilters({ search: event.target.value })} />
-        </label>
+          <input id="history-search" ref={searchInput} name="search" type="search" value={filters.search ?? ""} maxLength={120} placeholder="Cari transaksi..." onChange={(event) => applyFilters({ search: event.target.value })} />
+          {filters.search && (
+            <button className={styles.clearSearch} type="button" aria-label="Hapus kata kunci" onClick={() => {
+              applyFilters({ search: "" });
+              searchInput.current?.focus();
+            }}><X size={18} aria-hidden="true" /></button>
+          )}
+        </div>
+        <div className={styles.typeChoices} role="group" aria-label="Tipe transaksi">
+          {typeChoices.map(({ label, type }) => (
+            <button key={label} className={styles.typeChoice} type="button" aria-pressed={filters.type === type} onClick={() => {
+              const category = historyCategories(type).find((name) => name === filters.category);
+              applyFilters({ type, category });
+            }}>{label}</button>
+          ))}
+        </div>
         <div className={styles.filterGrid}>
           <label className={styles.field}>
             Bulan
             <input name="month" type="month" value={filters.month ?? ""} onChange={(event) => applyFilters({ month: event.target.value })} />
-          </label>
-          <label className={styles.field}>
-            Tipe
-            <select name="type" value={filters.type ?? ""} onChange={(event) => {
-              const choice = event.target.value;
-              const type = isHistoryType(choice) ? choice : undefined;
-              const category = historyCategories(type).find((name) => name === filters.category);
-              applyFilters({ type, category });
-            }}>
-              <option value="">Semua tipe</option>
-              <option value="income">Pemasukan</option>
-              <option value="expense">Pengeluaran</option>
-            </select>
           </label>
           <label className={styles.field}>
             Dompet
@@ -231,24 +240,29 @@ export function TransactionHistoryView({ initialHistory, initialFilters, sharedR
         <ul id="transaction-list" className={styles.list} aria-busy={loading || paging}>
           {history.transactions.length ? history.transactions.map((transaction) => {
             const incoming = transaction.type === "income";
-            const DirectionIcon = incoming ? ArrowDownLeft : ArrowUpRight;
+            const transfer = transaction.type === "transfer";
+            const DirectionIcon = transfer ? ArrowLeftRight : incoming ? ArrowDownLeft : ArrowUpRight;
+            const directionStyle = transfer ? styles.transferIcon : incoming ? styles.incomeIcon : styles.expenseIcon;
+            const amountColor = transfer ? styles.transferAmount : incoming ? styles.incomeAmount : styles.expenseAmount;
             const amount = BigInt(transaction.amount);
             return (
               <li key={transaction.id} className={styles.row} data-transaction-id={transaction.id}>
-                <span className={incoming ? styles.incomeIcon : styles.expenseIcon} aria-hidden="true"><DirectionIcon size={20} strokeWidth={1.7} /></span>
+                <span className={directionStyle} aria-hidden="true"><DirectionIcon size={20} strokeWidth={1.7} /></span>
                 <div className={styles.rowCopy}>
                   <p className={styles.item}>{transaction.item}</p>
-                  <p className={styles.meta}>{transaction.wallet_name} · {transaction.category}</p>
+                  <p className={styles.meta}>
+                    {transfer ? `${transaction.from_wallet_name} → ${transaction.to_wallet_name}${transaction.item === "Transfer" ? "" : " · Transfer"}` : `${transaction.wallet_name} · ${transaction.category}`}
+                  </p>
                   <p className={styles.meta}>
                     <time dateTime={transaction.occurred_at}>{formatDate(transaction.occurred_at)}</time>
                     {" · "}<span className={styles.recorder}>{transaction.recorded_by === "self" ? "Anda" : "Pasangan"}</span>
                   </p>
                 </div>
                 <div className={styles.rowActions}>
-                  <DashboardAmount className={styles.amount} value={incoming ? amount : -amount} showPlus={incoming} />
-                  {transaction.recorded_by === "self" && (
-                    <button className={styles.neutralButton} type="button" disabled={loading} onClick={() => setEditing(transaction)}>Edit</button>
-                  )}
+                  <DashboardAmount className={`${styles.amount} ${amountColor}`} value={transaction.type === "expense" ? -amount : amount} showPlus={incoming} />
+                  {transaction.recorded_by === "self" && (transfer ? (
+                    <TransferDelete id={transaction.id} workspaceId={workspaceId} disabled={loading} onCommitted={committed} />
+                  ) : <button className={styles.neutralButton} type="button" disabled={loading} onClick={() => setEditing(transaction)}>Edit</button>)}
                 </div>
               </li>
             );

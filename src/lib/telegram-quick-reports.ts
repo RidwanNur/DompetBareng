@@ -3,6 +3,7 @@ import "server-only";
 import { formatDate, formatRupiah } from "@/lib/format";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { telegramWorkspaceLabels, type TelegramInlineKeyboard } from "@/lib/telegram";
+import { telegramRpcError } from "@/lib/telegram-diagnostics";
 import { formatTelegramReportMonth, shiftTelegramReportMonth } from "@/lib/telegram-report-date";
 import type { Rupiah, WorkspaceType } from "@/types/database";
 
@@ -15,18 +16,22 @@ type ReportQuery = { userId: number; workspaceType?: WorkspaceType } & (
 type Entry = {
   item: string;
   amount: Rupiah;
-  type: "income" | "expense";
   occurredAt: string;
-  wallet: string;
   recorder?: string;
-};
+} & (
+  | { type: "income" | "expense"; wallet: string }
+  | { type: "transfer"; fromWallet: string; toWallet: string }
+);
+
+type CategoryTotal = { name: string; total: Rupiah; percent: string };
 
 type TelegramQuickReport = { workspaceType: WorkspaceType } & (
   | { view: "balance"; total: Rupiah; wallets: { name: string; balance: Rupiah }[] }
   | { view: "history"; entries: Entry[] }
-  | { view: "today"; date: string; count: number; expense: Rupiah; entries: Entry[] }
+  | { view: "today"; date: string; count: number; income: Rupiah; expense: Rupiah; entries: Entry[] }
   | { view: "monthly"; month: string; income: Rupiah; expense: Rupiah; net: Rupiah; savingsRatio: string | null;
-    categories: { name: string; total: Rupiah; percent: string }[];
+    expenses: CategoryTotal[]; incomes: CategoryTotal[];
+    budgets: { category: string; percent: string }[];
     members?: { name: string; income: Rupiah; expense: Rupiah }[] }
 );
 
@@ -71,18 +76,28 @@ function readDecimal(value: unknown): string {
   return text;
 }
 
-function readEntries(value: unknown, workspaceType: WorkspaceType, expensesOnly: boolean) {
-  return readList(value, 5).map((entry): Entry => {
+function readEntries(value: unknown, workspaceType: WorkspaceType, limit = Infinity) {
+  return readList(value, limit).map((entry): Entry => {
     const row = readObject(entry);
     const { type } = row;
     const occurredAt = readText(row.occurred_at);
-    if ((type !== "expense" && (expensesOnly || type !== "income")) || !Number.isFinite(Date.parse(occurredAt))) {
+    if ((type !== "expense" && type !== "income" && type !== "transfer") || !Number.isFinite(Date.parse(occurredAt))) {
       throw new Error(unreadable);
     }
-    return {
-      item: readText(row.item), amount: readMoney(row.amount), type, occurredAt, wallet: readText(row.wallet_name),
+    const detail = {
+      item: readText(row.item), amount: readMoney(row.amount), occurredAt,
       ...(workspaceType === "household" && { recorder: readText(row.creator_name) }),
     };
+    return type === "transfer"
+      ? { ...detail, type, fromWallet: readText(row.from_wallet_name), toWallet: readText(row.to_wallet_name) }
+      : { ...detail, type, wallet: readText(row.wallet_name) };
+  });
+}
+
+function readCategoryTotals(value: unknown) {
+  return readList(value, 3).map((entry): CategoryTotal => {
+    const category = readObject(entry);
+    return { name: readText(category.category), total: readMoney(category.total), percent: readDecimal(category.percent) };
   });
 }
 
@@ -99,15 +114,18 @@ function readReport(data: Record<string, unknown>, query: ReportQuery): Telegram
         return { name: readText(wallet.name), balance: readMoney(wallet.balance, true) };
       }) };
     case "history":
-      return { view: query.view, workspaceType, entries: readEntries(data.transactions, workspaceType, false) };
+      return { view: query.view, workspaceType, entries: readEntries(data.transactions, workspaceType, 5) };
     case "today": {
       const { transaction_count: count, date } = data;
-      const entries = readEntries(data.transactions, workspaceType, true);
+      const entries = readEntries(data.transactions, workspaceType);
       if (typeof count !== "number" || !Number.isSafeInteger(count) || count < entries.length ||
         typeof date !== "string" || !datePattern.test(date) || !Number.isFinite(Date.parse(date))) {
         throw new Error(unreadable);
       }
-      return { view: query.view, workspaceType, count, date, expense: readMoney(data.total_expense), entries };
+      return {
+        view: query.view, workspaceType, count, date, entries,
+        income: readMoney(data.total_income), expense: readMoney(data.total_expense),
+      };
     }
     case "monthly": {
       if (data.month !== query.month) throw new Error(unreadable);
@@ -115,9 +133,10 @@ function readReport(data: Record<string, unknown>, query: ReportQuery): Telegram
         view: query.view, workspaceType, month: query.month,
         income: readMoney(data.total_income), expense: readMoney(data.total_expense), net: readMoney(data.net_cash_flow, true),
         savingsRatio: data.savings_ratio_percent === null ? null : readDecimal(data.savings_ratio_percent),
-        categories: readList(data.top_expenses, 3).map((entry) => {
-          const category = readObject(entry);
-          return { name: readText(category.category), total: readMoney(category.total), percent: readDecimal(category.percent) };
+        expenses: readCategoryTotals(data.top_expenses), incomes: readCategoryTotals(data.income_categories),
+        budgets: readList(data.budgets ?? [], 5).map((entry) => {
+          const budget = readObject(entry);
+          return { category: readText(budget.category), percent: readDecimal(budget.percent) };
         }),
         ...(workspaceType === "household" && { members: readList(data.members, 2).map((entry) => {
           const member = readObject(entry);
@@ -137,7 +156,7 @@ export async function getTelegramQuickReport(query: ReportQuery): Promise<
     p_view: query.view,
     p_month: query.view === "monthly" ? query.month : null,
   });
-  if (error) throw new Error(unreadable);
+  if (error) throw telegramRpcError("get_telegram_quick_report", error);
   const raw = readObject(data);
   switch (raw.status) {
     case "ok":
@@ -167,9 +186,18 @@ function label(value: string, max: number) {
 }
 
 function entryLine(entry: Entry, date: Intl.DateTimeFormat) {
-  const amount = entry.type === "income" ? "+" + money(entry.amount) : money(-BigInt(entry.amount));
   const recorder = entry.recorder ? " · " + label(entry.recorder, 48) : "";
-  return `${date.format(new Date(entry.occurredAt))} · ${label(entry.item, 140)} · ${amount} · ${label(entry.wallet, 88)}${recorder}`;
+  const heading = `${date.format(new Date(entry.occurredAt))} · ${label(entry.item, 140)} · `;
+  if (entry.type === "transfer") {
+    return `${heading}⇄ ${money(entry.amount)} · ${label(entry.fromWallet, 88)} → ${label(entry.toWallet, 88)}${recorder}`;
+  }
+  const amount = entry.type === "income" ? "+" + money(entry.amount) : money(-BigInt(entry.amount));
+  return `${heading}${amount} · ${label(entry.wallet, 88)}${recorder}`;
+}
+
+function categoryLines(categories: CategoryTotal[], emptyMessage: string) {
+  return categories.length ? categories.map((entry, index) =>
+    `${index + 1}. ${label(entry.name, 80)} · ${money(entry.total)} (${percentage(entry.percent)})`) : [emptyMessage];
 }
 
 function balanceMessages(report: Extract<TelegramQuickReport, { view: "balance" }>, workspaceName: string) {
@@ -208,11 +236,17 @@ export function renderTelegramQuickReport(report: TelegramQuickReport): { messag
       const date = formatDate(report.date + "T00:00:00+07:00");
       const entries = report.entries.map((entry) => entryLine(entry, shortTime));
       const remaining = report.count - entries.length;
-      const lines = [`Hari Ini · ${workspaceName}`, date + " WIB", `Total pengeluaran ${money(report.expense)}`, "",
-        ...(entries.length ? entries : ["Belum ada pengeluaran hari ini."]),
-        ...(remaining ? [`${groupedInteger.format(remaining)} pengeluaran lainnya.`] : []),
-      ];
-      return { messages: [lines.join("\n")] };
+      const heading = `Hari Ini · ${workspaceName}`;
+      const messages = [[heading, date + " WIB", `Total Pemasukan hari ini ${money(report.income)}`,
+        `Total Pengeluaran hari ini ${money(report.expense)}`, ""].join("\n")];
+      const lines = entries.length ? entries : ["Belum ada transaksi hari ini."];
+      if (remaining) lines.push(`${groupedInteger.format(remaining)} transaksi lainnya.`);
+      for (const line of lines) {
+        const index = messages.length - 1;
+        if (messages[index].length + line.length + 1 > maximumMessageLength) messages.push(`${heading} (lanjutan)\n\n${line}`);
+        else messages[index] += "\n" + line;
+      }
+      return { messages };
     }
     case "monthly": {
       const lines = [
@@ -221,12 +255,17 @@ export function renderTelegramQuickReport(report: TelegramQuickReport): { messag
         `Selisih bersih ${money(report.net)}`,
         `Rasio tabungan ${report.savingsRatio === null ? "— (belum ada pemasukan)" : percentage(report.savingsRatio)}`,
         "", "Top 3 kategori pengeluaran",
-        ...(report.categories.length ? report.categories.map((entry, index) =>
-          `${index + 1}. ${label(entry.name, 80)} · ${money(entry.total)} (${percentage(entry.percent)})`) : ["Belum ada pengeluaran."]),
+        ...categoryLines(report.expenses, "Belum ada pengeluaran."),
+        "", "Ringkasan Kategori Pemasukan",
+        ...categoryLines(report.incomes, "Belum ada pemasukan."),
       ];
       if (report.members?.length) {
         lines.push("", "Ringkasan per Anggota", ...report.members.map((member) =>
           `${label(member.name, 48)} · Masuk ${money(member.income)} · Keluar ${money(member.expense)}`));
+      }
+      if (report.budgets.length) {
+        lines.push("", "Status Anggaran", ...report.budgets.map((budget) =>
+          `${label(budget.category, 80)} · ${percentage(budget.percent)} terpakai`));
       }
       return { messages: [lines.join("\n")], keyboard: monthKeyboard(report.month, report.workspaceType) };
     }

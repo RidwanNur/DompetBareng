@@ -113,6 +113,86 @@
   gap: 0.75rem;
 }
 
+.entryModes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+.entryModes > button {
+  padding-inline: 0.625rem;
+}
+
+.entryModes > [aria-pressed="true"] {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 9%, var(--surface));
+  color: var(--primary);
+}
+
+.templateBar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+.templateChips {
+  display: flex;
+  gap: 0.375rem;
+  min-inline-size: 0;
+  padding: 0.1875rem;
+  overflow-x: auto;
+}
+
+.templateChip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.375rem;
+  min-block-size: 2.75rem;
+  max-inline-size: min(16rem, 64vw);
+  padding-inline: 0.625rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--page);
+  color: var(--primary);
+  font-size: 0.8125rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.templateChip svg { flex: none; }
+
+.templateChip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.templateChip:hover:not(:disabled) { border-color: var(--primary); }
+.templateChip:disabled { opacity: 0.65; cursor: wait; }
+
+.templateManage,
+.templateHint a {
+  color: var(--primary);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.templateManage {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 2.75rem;
+  font-size: 0.8125rem;
+}
+
+.templateHint {
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
+}
+
 .modeSwitch {
   justify-self: start;
   color: var(--primary);

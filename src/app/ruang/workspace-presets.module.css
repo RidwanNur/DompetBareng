@@ -1,0 +1,182 @@
+.panel,
+.dialog {
+  min-inline-size: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--card-radius);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.panel {
+  display: grid;
+  gap: 1rem;
+  padding: clamp(1.125rem, 4vw, 2rem);
+  scroll-margin-block-start: 1rem;
+}
+
+.heading,
+.dialogHeading,
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.heading > div,
+.row > dl {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.heading h2 {
+  font-size: clamp(1.5rem, 4vw, 2.25rem);
+}
+
+.list {
+  display: grid;
+}
+
+.row {
+  padding-block: 0.875rem;
+  border-block-start: 1px solid var(--border);
+}
+
+.row:last-child {
+  padding-block-end: 0;
+}
+
+.row dt {
+  font-weight: 700;
+}
+
+.row dd + dd {
+  margin-block-start: 0.25rem;
+}
+
+.meta,
+.error,
+.notice {
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.meta { color: var(--text-secondary); }
+.error { color: var(--negative); }
+.notice { color: var(--primary); }
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+.primaryButton,
+.secondaryButton,
+.deleteButton,
+.close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 2.75rem;
+  max-inline-size: 100%;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.625rem;
+  font-size: 0.875rem;
+  font-weight: 700;
+  text-align: center;
+  cursor: pointer;
+}
+
+.primaryButton {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--surface);
+}
+
+.deleteButton {
+  border-color: var(--negative);
+  color: var(--negative);
+}
+
+.close {
+  flex: none;
+  inline-size: 2.75rem;
+  padding: 0;
+}
+
+.primaryButton:disabled,
+.secondaryButton:disabled,
+.deleteButton:disabled,
+.close:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.secondaryButton:hover:not(:disabled),
+.close:hover:not(:disabled) {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.dialog {
+  position: fixed;
+  inset: 0;
+  inline-size: min(34rem, calc(100% - 1.5rem));
+  max-block-size: calc(100dvh - 1.5rem);
+  margin: auto;
+  padding: clamp(1rem, 4vw, 1.75rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+
+.dialog[open],
+.form,
+.formGrid,
+.field {
+  display: grid;
+  gap: 0.75rem;
+  min-inline-size: 0;
+}
+
+.dialog::backdrop { background: rgb(15 23 42 / 56%); }
+
+.dialogHeading {
+  flex-wrap: nowrap;
+  align-items: center;
+}
+
+.dialogHeading h2 {
+  font-size: clamp(1.375rem, 4vw, 1.875rem);
+}
+
+.form > button { justify-self: start; }
+
+.field {
+  gap: 0.25rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.field :is(input, select, textarea) {
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 2.75rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.625rem;
+  background: var(--page);
+  font-size: 1rem;
+  font-weight: 400;
+}
+
+.field textarea { resize: vertical; }
+
+@media (min-width: 36rem) {
+  .formGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

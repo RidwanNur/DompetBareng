@@ -15,6 +15,19 @@ export function DashboardOverview({ summary, workspaceName, shared }: {
         <span className={styles.balanceIcon} aria-hidden="true"><Wallet size={25} strokeWidth={1.65} /></span>
         <h2 id="balance-title">Total Saldo</h2>
         <DashboardAmount className={styles.balanceAmount} value={summary.total_balance} />
+        {summary.wallet_balances.length > 0 && (
+          <div className={styles.walletBalances}>
+            <h3 id="dashboard-wallets-title">Saldo Dompet</h3>
+            <dl aria-labelledby="dashboard-wallets-title">
+              {summary.wallet_balances.map(({ wallet_id, wallet_name, balance }) => (
+                <div key={wallet_id}>
+                  <dt>{wallet_name}</dt>
+                  <DashboardAmount as="dd" className={styles.walletAmount} value={balance} />
+                </div>
+              ))}
+            </dl>
+          </div>
+        )}
         <QuickInput workspaceId={summary.workspace_id} workspaceName={workspaceName} recordClassName={styles.record} shared={shared} />
       </section>
       <section className={styles.cashFlow} aria-label="Arus kas bulan ini" data-reveal data-lift>

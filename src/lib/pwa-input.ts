@@ -5,6 +5,7 @@ import { aiQuotaMessage, getDailyAiLimit } from "@/lib/ai-quota";
 import { getAppOrigin, getCurrentUser, isSupabaseConfigured } from "@/lib/auth";
 import { parseTransactions } from "@/lib/gemini";
 import { createClient } from "@/lib/supabase/server";
+import { isTransactionDate } from "@/lib/transaction-date";
 import { getWorkspaceState, isUuid } from "@/lib/workspaces";
 import { EXPENSE_CATEGORIES, INCOME_CATEGORIES, WALLET_TYPES, type Transaction, type TransactionDraft, type WalletType } from "@/types/database";
 
@@ -14,11 +15,23 @@ export class PwaInputError extends Error {
   }
 }
 
-type ManualDraft = Pick<Transaction, "item" | "amount" | "type" | "category" | "wallet_id"> & { wallet_type: WalletType };
+type ManualDraft = Pick<Transaction, "item" | "amount" | "type" | "category" | "wallet_id"> & {
+  wallet_type: WalletType;
+  occurred_at?: string;
+  note?: string;
+};
 type ExtractionInput =
   | { inputId: string; workspaceId?: string; text: string }
   | { inputId: string; workspaceId?: string; receipt: File };
-type Input = ExtractionInput | { inputId: string; workspaceId?: string; manual: ManualDraft };
+type TransferDraft = {
+  from_wallet_id: string;
+  to_wallet_id: string;
+  amount: string;
+  occurred_at: string;
+  note: string;
+};
+type Input = ExtractionInput | { inputId: string; workspaceId?: string; manual: ManualDraft } |
+  { inputId: string; workspaceId?: string; transfer: TransferDraft };
 
 const maxReceiptBytes = 4 * 1024 * 1024;
 const maxMultipartBytes = maxReceiptBytes + 16 * 1024;
@@ -29,6 +42,7 @@ const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const heicBrands = ["heic", "heix", "hevc", "hevx"];
 const invalidInput = "Isi teks atau pilih satu foto struk yang valid.";
 const invalidManual = "Isi rincian transaksi manual yang valid.";
+const invalidTransfer = "Isi rincian transfer yang valid.";
 const maxRupiah = "9223372036854775807";
 const oversizeReceipt = "Ukuran struk maksimal 4 MiB.";
 const unavailable = "Transaksi belum bisa disimpan. Coba lagi.";
@@ -85,22 +99,42 @@ function inputIds(inputId: unknown, workspaceId: unknown, shared: boolean) {
   return { inputId, workspaceId };
 }
 
+function isValidAmount(amount: unknown): amount is string {
+  return typeof amount === "string" && amount.length <= maxRupiah.length && /^[1-9][0-9]*$/.test(amount) &&
+    amount === amount.trim() && (amount.length < maxRupiah.length || amount <= maxRupiah);
+}
+
+function readTransferDraft(data: Record<string, unknown>): TransferDraft {
+  const { from_wallet_id, to_wallet_id, amount, occurred_at, note = "" } = data;
+  if (
+    Object.keys(data).some((key) => !["mode", "input_id", "workspace_id", "from_wallet_id", "to_wallet_id", "amount", "occurred_at", "note"].includes(key)) ||
+    !isUuid(from_wallet_id) || !isUuid(to_wallet_id) || !isValidAmount(amount) ||
+    typeof occurred_at !== "string" || !isTransactionDate(occurred_at.slice(0, 10)) ||
+    !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|\+07:00)$/.test(occurred_at) ||
+    typeof note !== "string" || note.includes("\0") || note.trim().length > maxManualItemLength
+  ) throw new PwaInputError(400, invalidTransfer);
+
+  const from = from_wallet_id.toLowerCase();
+  const to = to_wallet_id.toLowerCase();
+  if (from === to) throw new PwaInputError(400, "Pilih dompet asal dan tujuan yang berbeda.");
+  return { from_wallet_id: from, to_wallet_id: to, amount, occurred_at, note: note.trim() };
+}
+
 function readManualDraft(value: unknown): ManualDraft {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new PwaInputError(400, invalidManual);
   }
 
-  const { item, amount, type, category, wallet_id, wallet_type } = value as Record<string, unknown>;
+  const { item, amount, type, category, wallet_id, wallet_type, occurred_at, note } = value as Record<string, unknown>;
   const title = typeof item === "string" ? item.trim() : "";
   const categories = type === "income" ? INCOME_CATEGORIES : EXPENSE_CATEGORIES;
   const selectedCategory = categories.find((entry) => entry === category);
   const walletType = WALLET_TYPES.find((entry) => entry === wallet_type);
   if (
-    Object.keys(value).some((key) => !["item", "amount", "type", "category", "wallet_id", "wallet_type"].includes(key)) ||
+    Object.keys(value).some((key) => !["item", "amount", "type", "category", "wallet_id", "wallet_type", "occurred_at", "note"].includes(key)) ||
     !title || title.includes("\0") || title.length > maxManualItemLength || !isUuid(wallet_id) || !walletType ||
-    typeof amount !== "string" || amount.length > maxRupiah.length || !/^[1-9][0-9]*$/.test(amount) ||
-    amount !== amount.trim() ||
-    (amount.length === maxRupiah.length && amount > maxRupiah) ||
+    !isValidAmount(amount) || (occurred_at !== undefined && !isTransactionDate(occurred_at)) ||
+    (note !== undefined && (typeof note !== "string" || note.includes("\0") || note.trim().length > 400)) ||
     (type !== "income" && type !== "expense") || !selectedCategory
   ) {
     throw new PwaInputError(400, invalidManual);
@@ -109,6 +143,8 @@ function readManualDraft(value: unknown): ManualDraft {
   return {
     item: title, amount: amount as ManualDraft["amount"], type, category: selectedCategory,
     wallet_id: wallet_id.toLowerCase(), wallet_type: walletType,
+    ...(occurred_at && { occurred_at }),
+    ...(note?.trim() && { note: note.trim() }),
   };
 }
 
@@ -118,14 +154,14 @@ async function readInput(request: Request, shared: boolean): Promise<Input> {
   try {
     if (!shared && mediaType === "application/json") {
       const data: unknown = await boundBody(request, contentType, maxJsonBytes, "Teks transaksi terlalu panjang.").json();
-      if (
-        typeof data !== "object" || data === null || Array.isArray(data) ||
-        Object.keys(data).some((key) => !["text", "manual", "input_id", "workspace_id"].includes(key))
-      ) {
+      if (typeof data !== "object" || data === null || Array.isArray(data)) throw new PwaInputError(400, invalidInput);
+      const fields = data as Record<string, unknown>;
+      const { text, manual, input_id, workspace_id } = fields;
+      const ids = inputIds(input_id, workspace_id, shared);
+      if (fields.mode === "transfer") return { transfer: readTransferDraft(fields), ...ids };
+      if (Object.keys(data).some((key) => !["text", "manual", "input_id", "workspace_id"].includes(key))) {
         throw new PwaInputError(400, invalidInput);
       }
-      const { text, manual, input_id, workspace_id } = data as Record<string, unknown>;
-      const ids = inputIds(input_id, workspace_id, shared);
       if (manual !== undefined) {
         if (text !== undefined) throw new PwaInputError(400, invalidManual);
         return { manual: readManualDraft(manual), ...ids };
@@ -203,13 +239,13 @@ function transactionCount(count: unknown) {
 }
 
 async function saveTransactions(
-  supabase: PwaClient, workspaceId: string, input: Input, transactions: readonly (ManualDraft | TransactionDraft)[], claimToken?: string,
+  supabase: PwaClient, workspaceId: string, input: Input, transactions: readonly (Omit<ManualDraft, "note"> | TransactionDraft)[], claimToken?: string,
 ) {
   const { data, error } = await supabase.rpc("save_pwa_transactions", {
     p_workspace_id: workspaceId,
     p_input_id: input.inputId,
     p_transactions: transactions,
-    p_raw_input: "text" in input ? input.text : null,
+    p_raw_input: "text" in input ? input.text : "manual" in input ? input.manual.note ?? null : null,
     ...(claimToken && { p_extraction_claim_token: claimToken }),
   });
   if (error) throw new PwaInputError(503, unavailable);
@@ -232,7 +268,23 @@ export async function recordPwaInput(request: Request, shared = false): Promise<
   }
 
   const supabase = await createClient();
-  if ("manual" in input) return (await saveTransactions(supabase, workspaceId, input, [input.manual])).count;
+  if ("transfer" in input) {
+    const { from_wallet_id, to_wallet_id, amount, occurred_at, note } = input.transfer;
+    const { data, error } = await supabase.rpc("save_pwa_transfer", {
+      p_workspace_id: workspaceId, p_input_id: input.inputId, p_from_wallet_id: from_wallet_id,
+      p_to_wallet_id: to_wallet_id, p_amount: amount, p_occurred_at: occurred_at, p_note: note,
+    });
+    if (error) throw new PwaInputError(503, unavailable);
+    checkInputStatus(data);
+    if (data?.status === "invalid_wallet") throw new PwaInputError(400, "Pilih dua dompet aktif di ruang ini.");
+    if (data?.status === "invalid_input") throw new PwaInputError(400, invalidTransfer);
+    if (data?.status !== "saved" && data?.status !== "duplicate") throw new PwaInputError(503, unavailable);
+    return 1;
+  }
+  if ("manual" in input) {
+    const { note, ...draft } = input.manual;
+    return (await saveTransactions(supabase, workspaceId, input, [draft])).count;
+  }
 
   const content = await geminiInput(input);
   const limit = getDailyAiLimit();

@@ -13,13 +13,14 @@ export function isHistoryMonth(value: unknown): value is string {
 }
 
 export function isHistoryType(value: unknown): value is HistoryTypeFilter {
-  return value === "income" || value === "expense";
+  return value === "income" || value === "expense" || value === "transfer";
 }
 
 export function historyCategories(type?: HistoryTypeFilter) {
   if (type === "income") return INCOME_CATEGORIES;
   if (type === "expense") return EXPENSE_CATEGORIES;
-  return [...new Set([...EXPENSE_CATEGORIES, ...INCOME_CATEGORIES])];
+  if (type === "transfer") return ["Transfer"] as const;
+  return [...new Set([...EXPENSE_CATEGORIES, ...INCOME_CATEGORIES, "Transfer" as const])];
 }
 
 export function readHistoryPageFilters(read: (name: HistoryFilterName) => unknown): TransactionHistoryFilters {

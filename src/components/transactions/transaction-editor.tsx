@@ -5,7 +5,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   EXPENSE_CATEGORIES,
   INCOME_CATEGORIES,
-  type DashboardTransaction,
+  type CashFlowDashboardTransaction,
   type TransactionEditorContext,
 } from "@/types/database";
 import styles from "./history.module.css";
@@ -20,7 +20,7 @@ function wibDateTime(value: string) {
 }
 
 type EditorProps = {
-  transaction: DashboardTransaction;
+  transaction: CashFlowDashboardTransaction;
   workspaceId: string;
   onDismiss: () => void;
   onCommitted: (message: string) => void;

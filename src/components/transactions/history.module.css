@@ -60,6 +60,47 @@
   color: var(--text-secondary);
 }
 
+.search input::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+.clearSearch {
+  display: grid;
+  place-items: center;
+  min-inline-size: 2.75rem;
+  min-block-size: 2.75rem;
+  margin-inline-end: -0.5rem;
+  border-radius: 0.625rem;
+  cursor: pointer;
+}
+
+.typeChoices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+.typeChoice {
+  min-block-size: 2.75rem;
+  padding-inline: clamp(0.5rem, 2vw, 0.875rem);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.8125rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.clearSearch:hover,
+.typeChoice:hover,
+.typeChoice[aria-pressed="true"] {
+  color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 8%, var(--surface));
+}
+
+.typeChoice[aria-pressed="true"] {
+  border-color: var(--primary);
+}
+
 .filterGrid,
 .editGrid {
   display: grid;
@@ -119,7 +160,8 @@
 }
 
 .incomeIcon,
-.expenseIcon {
+.expenseIcon,
+.transferIcon {
   display: grid;
   place-items: center;
   inline-size: 2rem;
@@ -136,6 +178,15 @@
   background: color-mix(in srgb, var(--negative) 9%, var(--surface));
   color: var(--negative);
 }
+
+.transferIcon {
+  background: color-mix(in srgb, var(--transfer) 9%, var(--surface));
+  color: var(--transfer);
+}
+
+.incomeAmount { color: color-mix(in srgb, var(--positive) 76%, var(--text)); }
+.expenseAmount { color: var(--negative); }
+.transferAmount { color: var(--transfer); }
 
 .rowCopy,
 .rowActions {
@@ -269,6 +320,10 @@ a.neutralButton:hover {
   gap: 1rem;
 }
 
+.transferConfirm {
+  text-align: start;
+}
+
 .dialog::backdrop {
   background: rgb(15 23 42 / 56%);
 }
@@ -308,7 +363,7 @@ a.neutralButton:hover {
   }
 
   .filterGrid {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 
   .row {
@@ -318,7 +373,8 @@ a.neutralButton:hover {
   }
 
   .incomeIcon,
-  .expenseIcon {
+  .expenseIcon,
+  .transferIcon {
     inline-size: 2.5rem;
     block-size: 2.5rem;
   }

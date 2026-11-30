@@ -94,7 +94,8 @@
 
 .balanceIcon,
 .incomeIcon,
-.expenseIcon {
+.expenseIcon,
+.transferIcon {
   display: grid;
   flex: none;
   place-items: center;
@@ -119,6 +120,38 @@
   line-height: 1.12;
   letter-spacing: -0.045em;
   overflow-wrap: anywhere;
+}
+
+.walletBalances {
+  inline-size: 100%;
+  margin-block-start: 0.375rem;
+  padding-block-start: 0.75rem;
+  border-block-start: 1px solid var(--border);
+  font-size: 0.875rem;
+}
+
+.walletBalances h3 {
+  margin-block-end: 0.375rem;
+  color: var(--text-secondary);
+  font: inherit;
+  font-weight: 700;
+}
+
+.walletBalances dl {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.walletBalances dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  gap: 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.walletAmount {
+  font-weight: 700;
+  text-align: end;
 }
 
 .record,
@@ -173,6 +206,15 @@
   color: var(--negative);
 }
 
+.transferIcon {
+  background: color-mix(in srgb, var(--transfer) 9%, var(--surface));
+  color: var(--transfer);
+}
+
+.incomeAmount { color: color-mix(in srgb, var(--positive) 76%, var(--text)); }
+.expenseAmount { color: var(--negative); }
+.transferAmount { color: var(--transfer); }
+
 .metricCopy {
   min-inline-size: 0;
   container-type: inline-size;
@@ -214,7 +256,7 @@
   border-block-start: 1px solid var(--border);
 }
 
-.transaction > :is(.incomeIcon, .expenseIcon) {
+.transaction > :is(.incomeIcon, .expenseIcon, .transferIcon) {
   inline-size: 2.125rem;
   block-size: 2.125rem;
   border-radius: 0.625rem;

@@ -7,6 +7,7 @@ import { formatDateTime } from "@/lib/format";
 import { invitationPath, isInvitationCode } from "@/lib/navigation";
 import type { WorkspaceAction, WorkspaceState, WorkspaceType } from "@/types/database";
 import styles from "./ruang.module.css";
+import { WorkspacePresets } from "./workspace-presets";
 
 const tabs = [
   { type: "personal", title: "Pribadi", Icon: LockKeyhole },
@@ -257,6 +258,9 @@ export function WorkspaceSettings({ initialState, inviteCode }: { initialState: 
         )}
       </section>
       {viewedWorkspace && <WalletManagement key={viewedWorkspace.id} workspaceId={viewedWorkspace.id} />}
+      {viewedWorkspace?.id === state.active_workspace_id && (
+        <WorkspacePresets key={`presets:${viewedWorkspace.id}`} workspaceId={viewedWorkspace.id} workspaceName={viewedWorkspace.name} />
+      )}
     </div>
   );
 }

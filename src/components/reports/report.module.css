@@ -191,6 +191,41 @@
   cursor: pointer;
 }
 
+.categoryHeading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.25rem 0.75rem;
+}
+
+.budgetLink {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 2.75rem;
+  color: var(--primary);
+  font-size: 0.875rem;
+  font-weight: 700;
+}
+
+.budgetLink:hover {
+  text-decoration: underline;
+}
+
+.budgetAmounts,
+.budgetBadge {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.budgetBadge {
+  padding: 0.125rem 0.4375rem;
+  border-radius: 0.375rem;
+  background: color-mix(in srgb, var(--negative) 11%, var(--surface));
+  color: #991b1b;
+  font-size: 0.75rem;
+}
+
 .categoryLink:is(:hover, :focus-visible) {
   background: color-mix(in srgb, var(--primary) 6%, var(--surface));
 }
@@ -248,6 +283,10 @@
 .track span[data-direction="income"] {
   background: var(--positive);
 }
+
+.track span[data-budget-tone="positive"] { background: var(--positive); }
+.track span[data-budget-tone="warning"] { background: var(--warning); }
+.track span[data-budget-tone="negative"] { background: var(--negative); }
 
 .wallets {
   display: grid;

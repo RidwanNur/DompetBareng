@@ -2,7 +2,7 @@ import "server-only";
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { isTelegramReportMonth } from "@/lib/telegram-report-date";
-import type { WorkspaceType } from "@/types/database";
+import type { WalletType, WorkspaceType } from "@/types/database";
 
 const botApiOrigin = "https://api.telegram.org";
 const telegramRequestTimeout = 5_000;
@@ -133,6 +133,7 @@ const quickCommands = {
   riwayat: "history",
   hariini: "today",
   laporan: "monthly",
+  template: "templates",
 } as const;
 
 export type TelegramQuickView = (typeof quickCommands)[keyof typeof quickCommands];
@@ -141,7 +142,7 @@ export function readTelegramQuickCommand(update: unknown) {
   const envelope = readPrivateMessage(update);
   if (!envelope || typeof envelope.message.text !== "string") return null;
 
-  const command = /^\/(menu|bantuan|saldo|riwayat|hariini|laporan)(?:@([A-Za-z0-9_]+))?(?:\s+([\s\S]+))?$/i
+  const command = /^\/(menu|bantuan|saldo|riwayat|hariini|laporan|template)(?:@([A-Za-z0-9_]+))?(?:\s+([\s\S]+))?$/i
     .exec(envelope.message.text.trim());
   if (!command || !matchesBotAlias(command[2])) return null;
 
@@ -172,18 +173,22 @@ export function readTelegramWorkspaceTags(text: string | undefined) {
   };
 }
 
-const transactionTypeTag = /(?<![\p{L}\p{N}_#/@])#(masuk|pemasukan|in|keluar|pengeluaran|out)(?![\p{L}\p{N}_])/giu;
+const transactionTypeTag = /(?<![\p{L}\p{N}_#/@])#(masuk|pemasukan|in|keluar|pengeluaran|out|transfer)(?![\p{L}\p{N}_])/giu;
+
+export type TelegramInputType = "income" | "expense" | "transfer";
 
 export function readTelegramTransactionType(text: string | undefined) {
-  const directions = new Set<"income" | "expense">();
+  const directions = new Set<TelegramInputType>();
   let content = text?.replace(transactionTypeTag, (_tag, label: string) => {
-    directions.add(/^(masuk|pemasukan|in)$/i.test(label) ? "income" : "expense");
+    directions.add(label.toLowerCase() === "transfer" ? "transfer" : /^(masuk|pemasukan|in)$/i.test(label) ? "income" : "expense");
     return "";
   }).trim() ?? "";
-  const command = /^\/(?:masuk|pemasukan)(?:@([A-Za-z0-9_]+))?(?=\s|$)/i.exec(content);
-  const incomeCommand = command !== null && matchesBotAlias(command[1]);
-  if (incomeCommand) {
-    directions.add("income");
+  const command = /^\/(masuk|pemasukan|transfer)(?:@([A-Za-z0-9_]+))?(?=\s|$)/i.exec(content);
+  const commandType = command && matchesBotAlias(command[2])
+    ? command[1].toLowerCase() === "transfer" ? "transfer" : "income"
+    : undefined;
+  if (command && commandType) {
+    directions.add(commandType);
     content = content.slice(command[0].length).trimStart();
   }
   if (content.startsWith("+")) {
@@ -194,8 +199,31 @@ export function readTelegramTransactionType(text: string | undefined) {
     text: content.replace(/[^\S\r\n]{2,}/g, " ") || undefined,
     forcedType: directions.size === 1 ? directions.values().next().value : undefined,
     conflicts: directions.size > 1,
-    incomeCommand,
+    incomeCommand: commandType === "income",
+    transferCommand: commandType === "transfer",
   };
+}
+
+const transferWalletTerms: Record<WalletType, string> = {
+  cash: String.raw`(?:tunai|cash)`,
+  bank: String.raw`(?:bank|rekening|atm)`,
+  ewallet: String.raw`(?:e[\s-]?wallet|dompet\s+digital|gopay|ovo|shopeepay|linkaja)`,
+};
+const transferWalletTerm = "(?:" + Object.values(transferWalletTerms).join("|") + ")";
+const walletDestination = new RegExp(String.raw`\bke\s+${transferWalletTerm}\b`, "i");
+const incompleteWalletTransfer = new RegExp(String.raw`^\s*(?:transfer|pindah)\s+(?:[\d.,]+\s*(?:rb|ribu|jt|juta)?\s*)?(?:dari\s+)?(?:${transferWalletTerm}\s*)?(?:ke\s*)?$`, "i");
+
+export function expectsTelegramTransfer(text: string | undefined) {
+  if (!text) return false;
+  if (/\b(?:tarik\s+tunai|top\s*up\s+(?:saldo\s+)?(?:e[\s-]?wallet|dompet\s+digital)|transfer\s+antar[\s-]?dompet)\b/i.test(text)) return true;
+  if (!/\b(?:transfer|pindah(?:kan)?)\b/i.test(text)) return false;
+  return walletDestination.test(text) || incompleteWalletTransfer.test(text);
+}
+
+export function hasTelegramTransferWallets(text: string | undefined, from: WalletType, to: WalletType) {
+  if (!text) return false;
+  const mentioned = (wallet: WalletType) => new RegExp(String.raw`\b${transferWalletTerms[wallet]}\b`, "i").test(text);
+  return mentioned(from) && mentioned(to);
 }
 
 function imageFileId(file: unknown) {
@@ -288,7 +316,7 @@ function readQuickCallback(parts: string[]): QuickCallback | null {
   }
   if (
     view !== "menu" && view !== "balance" && view !== "history" &&
-    view !== "today" && view !== "monthly" && view !== "workspace"
+    view !== "today" && view !== "monthly" && view !== "workspace" && view !== "templates"
   ) return null;
 
   if (parts.length === 2) return { view };
@@ -304,8 +332,8 @@ function originalTransactionIds(message: Record<string, unknown>) {
   for (const row of markup.inline_keyboard.slice(0, 40)) {
     if (!Array.isArray(row)) continue;
     const button = row.find((candidate) => isRecord(candidate) &&
-      typeof candidate.callback_data === "string" && candidate.callback_data.startsWith("edit:"));
-    const id: unknown = button?.callback_data.slice(5);
+      typeof candidate.callback_data === "string" && /^(?:edit|delete):/.test(candidate.callback_data));
+    const id: unknown = button?.callback_data.split(":")[1];
     if (isTransactionId(id)) ids.add(id.toLowerCase());
     if (ids.size === 20) break;
   }
@@ -336,6 +364,9 @@ export function readTelegramCallback(update: unknown) {
   }
   if (parts.length === 2 && action === "workspace" && isWorkspaceType(option)) {
     return { ...base, action, workspaceType: option } as const;
+  }
+  if (parts.length === 2 && action === "template" && isTransactionId(option) && queryId.length <= 128) {
+    return { ...base, action, templateId: option.toLowerCase() } as const;
   }
   if (parts.length === 3 && (action === "move" || action === "flip") && isTransactionId(id)) {
     const transactionId = id.toLowerCase();
@@ -473,7 +504,10 @@ export function telegramMessageReply(chatId: number, text: string, keyboard?: Te
   };
 }
 
-export async function sendTelegramMessage(chatId: number, text: string, extra?: TelegramForceReply) {
+export async function sendTelegramMessage(
+  chatId: number, text: string,
+  extra?: TelegramForceReply | { reply_markup: { inline_keyboard: TelegramInlineKeyboard } },
+) {
   const result = await callTelegram("sendMessage", { chat_id: chatId, text, ...extra });
   if (!isRecord(result) || !isPositiveInteger(result.message_id)) {
     throw new Error("Pesan Telegram tidak dapat dikirim.");

@@ -97,18 +97,35 @@ export type Transaction = TransactionDetails & CashFlow;
 export type TransactionDraft = Pick<TransactionDetails, "item" | "amount"> &
   CashFlow & { wallet_type: WalletType };
 
-export type DashboardTransaction = Pick<TransactionDetails, "id" | "item" | "amount" | "occurred_at"> &
-  CashFlow & { recorded_by: "self" | "partner"; wallet_name: string };
+type LedgerEntry = Pick<TransactionDetails, "id" | "item" | "amount" | "occurred_at"> &
+  { recorded_by: "self" | "partner" };
+
+export type CashFlowDashboardTransaction = LedgerEntry & CashFlow & { wallet_name: string };
+
+export type TransferEntry = LedgerEntry & {
+  type: "transfer";
+  category: "Transfer";
+  from_wallet_id: string;
+  from_wallet_name: string;
+  to_wallet_id: string;
+  to_wallet_name: string;
+};
+
+export type DashboardTransaction = CashFlowDashboardTransaction | TransferEntry;
+
+export type WalletBalance = { wallet_id: string; wallet_name: string; balance: Rupiah };
 
 export interface DashboardSummary {
   workspace_id: string;
   total_balance: Rupiah;
   total_income: Rupiah;
   total_expense: Rupiah;
+  wallet_balances: WalletBalance[];
   transactions: DashboardTransaction[];
 }
 
-export type HistoryTransaction = DashboardTransaction & Pick<TransactionDetails, "wallet_id">;
+export type CashFlowHistoryTransaction = CashFlowDashboardTransaction & Pick<TransactionDetails, "wallet_id">;
+export type HistoryTransaction = CashFlowHistoryTransaction | TransferEntry;
 
 export type TransactionEditorContext = {
   wallet_id: string;
@@ -119,7 +136,7 @@ export type TransactionHistoryFilters = {
   month?: string;
   type?: HistoryTransaction["type"];
   wallet_id?: string;
-  category?: IncomeCategory | ExpenseCategory;
+  category?: HistoryTransaction["category"];
   recorder?: HistoryTransaction["recorded_by"];
   search?: string;
   before_at?: string;
@@ -151,7 +168,7 @@ export interface MonthlyReport {
   health_status: FinancialHealthStatus;
   largest_expense: { category: ExpenseCategory; total: Rupiah } | null;
   category_totals: (CashFlow & { total: Rupiah })[];
-  wallet_balances: { wallet_id: string; wallet_name: string; balance: Rupiah }[];
+  wallet_balances: WalletBalance[];
   analysis: MonthlyAnalysis | null;
   analysis_stale: boolean;
   analysis_source: "ai" | "fallback" | null;

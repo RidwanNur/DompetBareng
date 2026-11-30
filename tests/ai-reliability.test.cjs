@@ -28,6 +28,7 @@ const sampleReport = {
 
 let provider;
 let rpc;
+let budgetWarnings;
 let providerCalls;
 let rpcCalls;
 const previousLoad = Module._load;
@@ -45,7 +46,8 @@ const originalEnv = Object.fromEntries([...Object.keys(config), "TELEGRAM_DAILY_
 function databaseRpc(role) {
   return async (name, args) => {
     rpcCalls.push({ role, name, args });
-    return { data: await rpc(role, name, args), error: null };
+    const data = name === "get_telegram_budget_warnings" ? await budgetWarnings(args) : await rpc(role, name, args);
+    return { data, error: null };
   };
 }
 
@@ -76,6 +78,7 @@ beforeEach(() => {
   providerCalls = [];
   rpcCalls = [];
   rpc = (_role, name) => { throw new Error(`Unexpected RPC ${name}`); };
+  budgetWarnings = () => [];
   provider = (model) => { throw new Error(`Unexpected Gemini request ${model}`); };
   global.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input);
@@ -112,11 +115,14 @@ function monthlyRequest(manual = false) {
 }
 
 function telegramRequest(id, text, token = secret) {
+  return telegramUpdate({ update_id: id, message: {
+    message_id: id, date: 1_795_727_600, from: { id: userId, is_bot: false }, chat: { id: userId, type: "private" }, text,
+  } }, token);
+}
+
+function telegramUpdate(update, token = secret) {
   return new Request(`${origin}/api/webhook/telegram`, {
-    method: "POST", headers: { "X-Telegram-Bot-Api-Secret-Token": token },
-    body: JSON.stringify({ update_id: id, message: {
-      message_id: id, date: 1_795_727_600, from: { id: userId, is_bot: false }, chat: { id: userId, type: "private" }, text,
-    } }),
+    method: "POST", headers: { "X-Telegram-Bot-Api-Secret-Token": token }, body: JSON.stringify(update),
   });
 }
 
@@ -193,7 +199,7 @@ test("Telegram commands bypass extraction and Gemini 503 releases the claim with
     if (name === "get_telegram_quick_report") {
       const report = { status: "ok", workspace_type: "personal", total_income: "0", total_expense: "0" };
       return args.p_view === "balance" ? { ...report, total_balance: "0", wallets: [] }
-        : { ...report, month: args.p_month, net_cash_flow: "0", savings_ratio_percent: null, top_expenses: [] };
+        : { ...report, month: args.p_month, net_cash_flow: "0", savings_ratio_percent: null, top_expenses: [], income_categories: [] };
     }
     if (name === "begin_telegram_input_in_workspace") {
       assert.equal(args.p_daily_limit, 60);
@@ -346,6 +352,25 @@ test("Telegram uses a compact Gemini schema for both ordinary expense examples",
   assert.equal(providerCalls.length, 2);
 });
 
+test("Telegram keeps a naturally worded salary in income and the Bank wallet", async (t) => {
+  t.mock.method(console, "info", () => {});
+  const salary = { item: "Gaji", amount: "5000000", type: "income", category: "Gaji", wallet_type: "bank" };
+  provider = (_model, body) => {
+    assert.equal(JSON.parse(body.contents[0].parts[0].text).pesan, "gaji 5jt bank");
+    return [salary];
+  };
+  rpc = (_role, name, args) => {
+    if (name === "begin_telegram_input_in_workspace") return { status: "ready", claim_token: claimToken };
+    assert.equal(name, "finish_telegram_input");
+    assert.deepEqual(args.p_transactions, [salary]);
+    return { status: "saved", transactions: [{ ...salary, id: claimToken, occurred_at: args.p_occurred_at,
+      workspace_id: workspace, workspace_name: "Pribadi", workspace_type: "personal", wallet_id: account, wallet_name: "Bank", can_move: false }] };
+  };
+  const response = await webhook(telegramRequest(42, "gaji 5jt bank"));
+  assert.equal(response.status, 200);
+  assert.match((await response.json()).text, /Gaji - \+Rp5\.000\.000 \(Gaji\) \[Pribadi\] · Bank\nPemasukan/);
+});
+
 test("Telegram logs the failure stage and provider code without leaking credentials", async (t) => {
   const warnings = t.mock.method(console, "warn", () => {});
   provider = () => Response.json({ error: { code: 400, status: "INVALID_ARGUMENT",
@@ -368,4 +393,277 @@ test("Telegram logs the failure stage and provider code without leaking credenti
   assert.equal(detail.stage, "claim_input");
   assert.equal(detail.errorCode, "TRANSPORT_FAILED");
   assert.doesNotMatch(JSON.stringify(warnings.mock.calls), new RegExp(`${apiKey}|${secret}|https://example.test`));
+});
+
+test("Telegram saves internal transfers with both wallets and asks for incomplete or identical wallets", async (t) => {
+  t.mock.method(console, "info", () => {});
+  const destination = "90000000-0000-0000-0000-000000000004";
+  const transfer = { item: "Tarik tunai", amount: "500000", type: "transfer", from_wallet: "bank", to_wallet: "cash" };
+  const external = { ...draft[0], item: "Transfer ke mama", amount: "500000", wallet_type: "bank" };
+  const examples = new Map([
+    ["tarik tunai 500rb dari bank", [transfer]],
+    ["topup ewallet 300rb dari bank", [{ ...transfer, item: "Topup ewallet", amount: "300000", to_wallet: "ewallet" }]],
+    ["150rb ewallet ke bank", [{ ...transfer, item: "Transfer", amount: "150000", from_wallet: "ewallet", to_wallet: "bank" }]],
+    ["transfer ke mama 500rb bank", [external]],
+    ["tarik tunai 500rb", [external]],
+    ["topup ewallet 500rb", [{ ...transfer, to_wallet: "ewallet" }]],
+    ["pindah 200rb bank ke bank", [{ ...transfer, from_wallet: "bank", to_wallet: "bank" }]],
+    ["pindah 200rb bank ke", [{ ...transfer, to_wallet: undefined }]],
+  ]);
+  provider = (_model, body) => {
+    const { pesan } = JSON.parse(body.contents[0].parts[0].text);
+    const schema = body.generationConfig.responseJsonSchema;
+    assert.equal(schema.maxItems, undefined);
+    assert.equal(schema.items.properties.category.enum, undefined);
+    assert.equal(schema.items.properties.from_wallet.type, "string");
+    assert.equal(schema.items.properties.to_wallet.type, "string");
+    assert.ok(schema.items.properties.type.enum.includes("transfer"));
+    return examples.get(pesan);
+  };
+  rpc = (_role, name, args) => {
+    if (name === "begin_telegram_input_in_workspace") return { status: "ready", claim_token: claimToken };
+    assert.equal(name, "finish_telegram_input");
+    const [entry] = args.p_transactions;
+    if (["tarik tunai 500rb", "topup ewallet 500rb", "pindah 200rb bank ke bank", "pindah 200rb bank ke"].includes(args.p_raw_input)) {
+      assert.equal(entry, undefined);
+      return { status: "empty", transactions: [] };
+    }
+    const expected = args.p_raw_input.startsWith("/transfer ") ? examples.get("150rb ewallet ke bank")[0]
+      : args.p_raw_input.endsWith("#transfer") ? transfer : examples.get(args.p_raw_input)[0];
+    assert.deepEqual(entry, expected);
+    const walletName = entry.from_wallet === "ewallet" ? "E-Wallet" : "Bank";
+    const receipt = { ...entry, id: claimToken, occurred_at: args.p_occurred_at, workspace_id: workspace,
+      workspace_name: "Pribadi", workspace_type: "personal", wallet_id: account, wallet_name: walletName, can_move: false };
+    return { status: "saved", transactions: [entry.type === "transfer" ? { ...receipt, category: "Transfer",
+      from_wallet_id: account, from_wallet_name: walletName, to_wallet_id: destination,
+      to_wallet_name: { cash: "Tunai", bank: "Bank", ewallet: "E-Wallet" }[entry.to_wallet] } : receipt] };
+  };
+
+  for (const [id, text, expected] of [
+    [30, "tarik tunai 500rb dari bank", /Tercatat! \[Transfer\] - Rp500\.000 \[Pribadi\]\nBank → Tunai\nTanggal:/],
+    [31, "/transfer 150rb ewallet ke bank", /E-Wallet → Bank/],
+    [32, "tarik tunai 500rb dari bank #transfer", /Bank → Tunai/],
+    [43, "topup ewallet 300rb dari bank", /Rp300\.000.*\nBank → E-Wallet/],
+  ]) {
+    const result = await webhook(telegramRequest(id, text));
+    assert.equal(result.status, 200);
+    const receipt = await result.json();
+    assert.match(receipt.text, expected);
+    assert.deepEqual(receipt.reply_markup.inline_keyboard, [[{ text: "Hapus", callback_data: `delete:${claimToken}` }]]);
+  }
+  const ordinary = await webhook(telegramRequest(33, "transfer ke mama 500rb bank"));
+  assert.match((await ordinary.json()).text, /Transfer ke mama - -Rp500\.000/);
+  for (const [id, text] of [[34, "tarik tunai 500rb"], [35, "pindah 200rb bank ke bank"], [36, "pindah 200rb bank ke"], [41, "topup ewallet 500rb"]]) {
+    const response = await webhook(telegramRequest(id, text));
+    assert.equal(response.status, 200);
+    assert.match((await response.json()).text, /dua dompet yang berbeda.*tarik tunai 500rb dari bank/);
+  }
+  assert.equal(providerCalls.length, 9);
+  assert(!rpcCalls.some(({ name }) => name === "release_telegram_input"));
+});
+
+test("Telegram Hapus callback calls the transfer-capable deletion RPC with HTTP 200", async (t) => {
+  const priorToken = process.env.TELEGRAM_BOT_TOKEN;
+  process.env.TELEGRAM_BOT_TOKEN = "123456:dont-send-test";
+  t.after(() => {
+    if (priorToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = priorToken;
+  });
+  const callback = t.mock.method(global, "fetch", async (url, params) => {
+    assert.equal(new URL(url).host, "api.telegram.org");
+    assert.match(new URL(url).pathname, /\/answerCallbackQuery$/);
+    assert.equal(JSON.parse(params.body).text, "Transaksi dihapus.");
+    return Response.json({ ok: true, result: true });
+  });
+  rpc = (_role, name, args) => {
+    assert.equal(name, "delete_telegram_transaction");
+    assert.deepEqual(args, { p_telegram_user_id: userId, p_transaction_id: claimToken });
+    return true;
+  };
+  const response = await webhook(new Request(`${origin}/api/webhook/telegram`, {
+    method: "POST", headers: { "X-Telegram-Bot-Api-Secret-Token": secret },
+    body: JSON.stringify({ callback_query: { id: "transfer-delete", data: `delete:${claimToken}`,
+      from: { id: userId, is_bot: false }, message: { message_id: 7, chat: { id: userId, type: "private" } } } }),
+  }));
+  assert.equal(response.status, 200);
+  assert.equal(callback.mock.callCount(), 1);
+  assert.equal(providerCalls.length, 0);
+});
+
+test("Telegram quick reports show income, expenses and transfers without calling Gemini", async () => {
+  const occurred_at = "2026-11-27T03:11:00Z";
+  const transactions = [
+    { item: "Gaji", amount: "5000000", type: "income", occurred_at, wallet_name: "Bank", creator_name: "Kamu" },
+    { item: "Americano", amount: "24000", type: "expense", occurred_at, wallet_name: "Tunai", creator_name: "Pasangan" },
+    { item: "Tarik tunai", amount: "500000", type: "transfer", occurred_at, from_wallet_name: "Bank", to_wallet_name: "Tunai", creator_name: "Kamu" },
+  ];
+  rpc = (_role, name, args) => {
+    assert.equal(name, "get_telegram_quick_report");
+    assert.equal(args.p_workspace_type, "household");
+    const common = { status: "ok", workspace_type: "household", transactions, total_income: "5000000", total_expense: "24000" };
+    if (args.p_view === "history") return common;
+    if (args.p_view === "today") return { ...common, date: "2026-11-27", transaction_count: 3 };
+    assert.equal(args.p_view, "monthly");
+    return { ...common, month: args.p_month, net_cash_flow: "4976000", savings_ratio_percent: "99.52",
+      top_expenses: [{ category: "Makan & Minum", total: "24000", percent: "100" }],
+      income_categories: [{ category: "Gaji", total: "5000000", percent: "100" }], members: [] };
+  };
+  const read = async (id, text) => {
+    const response = await webhook(telegramRequest(id, text));
+    assert.equal(response.status, 200);
+    return (await response.json()).text;
+  };
+  const history = await read(37, "/riwayat #rt");
+  assert.match(history, /27 Nov 2026 · Gaji · \+Rp5\.000\.000 · Bank · Kamu/);
+  assert.match(history, /Americano · -Rp24\.000 · Tunai · Pasangan/);
+  assert.match(history, /⇄ Rp500\.000 · Bank → Tunai/);
+  const today = await read(38, "/hariini #rt");
+  assert.match(today, /Total Pemasukan hari ini Rp5\.000\.000\nTotal Pengeluaran hari ini Rp24\.000/);
+  assert.match(today, /⇄ Rp500\.000 · Bank → Tunai/);
+  const report = await read(39, "/laporan 2026-11 #rt");
+  assert.match(report, /Top 3 kategori pengeluaran\n1\. Makan & Minum · Rp24\.000 \(100%\)/);
+  assert.match(report, /Ringkasan Kategori Pemasukan\n1\. Gaji · Rp5\.000\.000 \(100%\)/);
+  assert.match(await read(40, "/bantuan"), /Transfer antar-dompet: tarik tunai 500rb dari bank/);
+  assert.equal(providerCalls.length, 0);
+  assert.equal(rpcCalls.length, 3);
+});
+
+function telegramCallbackRequest(id, data) {
+  return telegramUpdate({ callback_query: {
+    id, data, from: { id: userId, is_bot: false },
+    message: { message_id: 70, chat: { id: userId, type: "private" } },
+  } });
+}
+
+function mockTelegramBot(t, run) {
+  const priorToken = process.env.TELEGRAM_BOT_TOKEN;
+  process.env.TELEGRAM_BOT_TOKEN = "123456:dont-send-test";
+  t.after(() => {
+    if (priorToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = priorToken;
+  });
+  const fetchGemini = global.fetch;
+  return t.mock.method(global, "fetch", async (input, options) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.hostname !== "api.telegram.org") return fetchGemini(input, options);
+    return run(url.pathname.split("/").at(-1), options?.body ? JSON.parse(options.body) : undefined);
+  });
+}
+
+function budgetReceipt(entry, occurred_at = "2026-11-26T17:00:00Z") {
+  return { ...entry, id: claimToken, occurred_at, workspace_id: workspace, workspace_name: "Pribadi",
+    workspace_type: "personal", wallet_id: account, wallet_name: "Tunai", can_move: true };
+}
+
+function exceededBudget(level) {
+  return { category: "Makan & Minum", month: "2026-11", spent: level === "exceeded" ? "100000" : "80000",
+    monthly_limit: "100000", percent: level === "exceeded" ? "100" : "80", level };
+}
+
+test("Telegram budget warnings cover text and receipt expenses at 80% and 100% with WIB dates", async (t) => {
+  t.mock.method(console, "info", () => {});
+  let expectedLevel = "warning";
+  provider = (_model, body) => {
+    if (expectedLevel === "exceeded") assert.equal(body.contents[0].parts[1].inlineData.mimeType, "image/png");
+    return draft;
+  };
+  mockTelegramBot(t, (method) => {
+    if (method === "getFile") return Response.json({ ok: true, result: { file_path: "photos/fixture.png" } });
+    assert.equal(method, "fixture.png");
+    return new Response(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]), { headers: { "content-type": "image/png" } });
+  });
+  rpc = (_role, name, args) => {
+    if (name === "begin_telegram_input_in_workspace") return { status: "ready", claim_token: claimToken };
+    assert.equal(name, "finish_telegram_input");
+    assert.equal(args.p_transactions[0].occurred_at, "2026-11-15");
+    return { status: "saved", transactions: [budgetReceipt(args.p_transactions[0], "2026-11-14T17:00:00Z")] };
+  };
+  budgetWarnings = (args) => {
+    assert.deepEqual(args, { p_telegram_user_id: userId, p_transaction_ids: [claimToken] });
+    return [exceededBudget(expectedLevel)];
+  };
+  const first = await webhook(telegramRequest(81, "Kopi 15rb 15/11/2026"));
+  assert.equal(first.status, 200);
+  assert.match((await first.json()).text,
+    /Tanggal: 15 Nov 2026[\s\S]*⚠️ Anggaran Makan & Minum sudah terpakai 80% \(Rp80\.000 \/ Rp100\.000\)\./);
+
+  expectedLevel = "exceeded";
+  const second = await webhook(telegramUpdate({ update_id: 82, message: {
+    message_id: 82, date: 1_795_727_600, from: { id: userId, is_bot: false }, chat: { id: userId, type: "private" },
+    caption: "15/11/2026", photo: [{ file_id: "fixture-image", width: 100, height: 100 }],
+  } }));
+  assert.equal(second.status, 200);
+  assert.match((await second.json()).text, /🚨 Anggaran Makan & Minum melebihi batas \(100% · Rp100\.000 \/ Rp100\.000\)\./);
+});
+
+test("Telegram adds a warning to the updated flip receipt without invoking Gemini", async (t) => {
+  const bot = mockTelegramBot(t, (_, params) => Response.json({ ok: true, result: params.message_id ? { message_id: 70 } : true }));
+  const transaction = budgetReceipt(draft[0]);
+  rpc = (_role, name, args) => {
+    if (name === "flip_telegram_transaction") {
+      assert.equal(args.p_target_type, "expense");
+      return { status: "flipped", transaction };
+    }
+    assert.equal(name, "get_telegram_transaction_receipts");
+    return [transaction];
+  };
+  budgetWarnings = () => [exceededBudget("exceeded")];
+  const response = await webhook(telegramCallbackRequest("flip-budget", `flip:expense:${claimToken}`));
+  assert.equal(response.status, 200);
+  const edit = bot.mock.calls.find(({ arguments: [url] }) => url.endsWith("/editMessageText"));
+  assert.match(JSON.parse(edit.arguments[1].body).text, /🚨 Anggaran Makan & Minum melebihi batas/);
+  assert.equal(providerCalls.length, 0);
+});
+
+test("Telegram lists and uses active templates once with a receipt and zero extraction quota", async (t) => {
+  mockTelegramBot(t, () => Response.json({ ok: true, result: true }));
+  const usedOperationIds = new Set();
+  const templateId = "90000000-0000-0000-0000-000000000025";
+  const template = { id: templateId, name: "Listrik PLN", type: "expense", amount: "350000" };
+  rpc = (_role, name, args) => {
+    if (name === "list_telegram_templates") {
+      assert.deepEqual(args, { p_telegram_user_id: userId, p_workspace_type: null });
+      return { status: "ok", workspace_id: workspace, workspace_type: "personal", templates: [template] };
+    }
+    assert.equal(name, "use_telegram_template");
+    assert.equal(args.p_telegram_user_id, userId);
+    assert.equal(args.p_template_id, templateId);
+    if (usedOperationIds.has(args.p_operation_id)) return { status: "duplicate" };
+    usedOperationIds.add(args.p_operation_id);
+    return { status: "saved", transaction: budgetReceipt({ ...draft[0], item: template.name, amount: template.amount }) };
+  };
+  budgetWarnings = () => [exceededBudget("warning")];
+
+  const menu = await (await webhook(telegramRequest(83, "/menu"))).json();
+  assert.ok(menu.reply_markup.inline_keyboard.flat().some((button) => button.text === "⚡ Template"));
+  const direct = await (await webhook(telegramRequest(84, "/template"))).json();
+  assert.equal(direct.reply_markup.inline_keyboard[0][0].text, "⚡ Listrik PLN · -Rp350rb");
+  const open = await (await webhook(telegramCallbackRequest("template-list", "quick:templates"))).json();
+  const selected = open.reply_markup.inline_keyboard[0][0].callback_data;
+  assert.equal(selected, `template:${templateId}`);
+  const response = await webhook(telegramCallbackRequest("apply-template", selected));
+  assert.equal(response.status, 200);
+  const receipt = await response.json();
+  assert.match(receipt.text, /Listrik PLN - -Rp350\.000.*\[Pribadi\][\s\S]*Tanggal: 27 Nov 2026[\s\S]*⚠️ Anggaran/);
+  assert.deepEqual(receipt.reply_markup.inline_keyboard.map((row) => row.map((button) => button.text)), [
+    ["Edit", "Hapus"], ["Pindah ke Rumah Tangga", "Ubah ke Pemasukan"],
+  ]);
+  assert.equal((await webhook(telegramCallbackRequest("apply-template", selected))).status, 200);
+  assert.equal(usedOperationIds.size, 1);
+  assert.equal(providerCalls.length, 0);
+  assert.ok(rpcCalls.every(({ name }) => ["list_telegram_templates", "use_telegram_template", "get_telegram_budget_warnings"].includes(name)));
+});
+
+test("Telegram monthly report includes budget status using the selected month and no Gemini", async () => {
+  rpc = (_role, name, args) => {
+    assert.equal(name, "get_telegram_quick_report");
+    assert.equal(args.p_month, "2026-10");
+    return { status: "ok", workspace_type: "personal", month: args.p_month, total_income: "0", total_expense: "80000",
+      net_cash_flow: "-80000", savings_ratio_percent: null, top_expenses: [], income_categories: [],
+      budgets: [exceededBudget("warning")] };
+  };
+  const response = await webhook(telegramRequest(85, "/laporan 2026-10"));
+  assert.equal(response.status, 200);
+  assert.match((await response.json()).text, /Status Anggaran\nMakan & Minum · 80% terpakai/);
+  assert.equal(providerCalls.length, 0);
 });
