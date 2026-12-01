@@ -575,7 +575,9 @@ test("Telegram quick reports show income, expenses and transfers without calling
   const report = await read(39, "/laporan 2026-11 #rt");
   assert.match(report, /Top 3 kategori pengeluaran\n1\. Makan & Minum · Rp24\.000 \(100%\)/);
   assert.match(report, /Ringkasan Kategori Pemasukan\n1\. Gaji · Rp5\.000\.000 \(100%\)/);
-  assert.match(await read(40, "/bantuan"), /Transfer antar-dompet: tarik tunai 500rb dari bank/);
+  const help = await read(40, "/bantuan");
+  assert.match(help, /transfer 3\.5jt bank ridwan ke bank hanin/);
+  assert.match(help, /topup ewallet 300rb dari bank/);
   assert.equal(providerCalls.length, 0);
   assert.equal(rpcCalls.length, 3);
 });
@@ -611,6 +613,47 @@ function exceededBudget(level) {
   return { category: "Makan & Minum", month: "2026-11", spent: level === "exceeded" ? "100000" : "80000",
     monthly_limit: "100000", percent: level === "exceeded" ? "100" : "80", level };
 }
+
+test("Telegram photo recording prefers the caption, then OCR, then the message day in WIB", async (t) => {
+  t.mock.method(console, "info", () => {});
+  const sentAt = new Date("2026-11-26T17:30:00Z");
+  const scenarios = [
+    { caption: "Tanggal 15/11/2026", ocrDate: "2026-11-16", savedDay: "2026-11-15", label: "15 Nov 2026" },
+    { ocrDate: "2026-11-16", savedDay: "2026-11-16", label: "16 Nov 2026" },
+    { ocrDate: "2026-11-31", savedDay: undefined, label: "27 Nov 2026" },
+  ];
+
+  mockTelegramBot(t, (method) => {
+    if (method === "getFile") return Response.json({ ok: true, result: { file_path: "photos/fixture.png" } });
+    assert.equal(method, "fixture.png");
+    return new Response(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]), { headers: { "content-type": "image/png" } });
+  });
+
+  for (const [index, scenario] of scenarios.entries()) {
+    provider = (_model, body) => {
+      assert.equal(body.contents[0].parts[1].inlineData.mimeType, "image/png");
+      return [{ ...draft[0], transaction_date: scenario.ocrDate }];
+    };
+    rpc = (_role, name, args) => {
+      if (name === "begin_telegram_input_in_workspace") return { status: "ready", claim_token: claimToken };
+      assert.equal(name, "finish_telegram_input");
+      const [entry] = args.p_transactions;
+      assert.equal(entry.occurred_at, scenario.savedDay);
+      assert.equal(args.p_occurred_at, sentAt.toISOString());
+      const recordedAt = entry.occurred_at ? `${entry.occurred_at}T00:00:00+07:00` : args.p_occurred_at;
+      return { status: "saved", transactions: [budgetReceipt(entry, recordedAt)] };
+    };
+
+    const id = 120 + index;
+    const response = await webhook(telegramUpdate({ update_id: id, message: {
+      message_id: id, date: sentAt.getTime() / 1_000,
+      from: { id: userId, is_bot: false }, chat: { id: userId, type: "private" },
+      caption: scenario.caption, photo: [{ file_id: "fixture-image", width: 100, height: 100 }],
+    } }));
+    assert.equal(response.status, 200);
+    assert.ok((await response.json()).text.includes(`Tanggal: ${scenario.label}`));
+  }
+});
 
 test("Telegram budget warnings cover text and receipt expenses at 80% and 100% with WIB dates", async (t) => {
   t.mock.method(console, "info", () => {});
@@ -718,4 +761,120 @@ test("Telegram monthly report includes budget status using the selected month an
   assert.equal(response.status, 200);
   assert.match((await response.json()).text, /Status Anggaran\nMakan & Minum · 80% terpakai/);
   assert.equal(providerCalls.length, 0);
+});
+
+test("Telegram resolves household and spouse transfer wallets against trusted scope", async (t) => {
+  t.mock.method(console, "info", () => {});
+  const walletId = (last) => "90000000-0000-0000-0000-0000000000" + last;
+  const bankRidwan = { id: walletId("41"), name: "Bank Ridwan", type: "bank" };
+  const bankHanin = { id: walletId("42"), name: "Bank Hanin", type: "bank" };
+  const ewalletRidwan = { id: walletId("43"), name: "E-Wallet Ridwan", type: "ewallet" };
+  const ewalletHanin = { id: walletId("44"), name: "E-Wallet Hanin", type: "ewallet" };
+  const cash = { id: walletId("45"), name: "Tunai", type: "cash" };
+  const alternateBank = { id: walletId("46"), name: "Bank Ridho", type: "bank" };
+  const all = [bankRidwan, bankHanin, ewalletRidwan, ewalletHanin, cash];
+  const personal = [bankRidwan, ewalletRidwan, cash];
+  const fixtures = [
+    { text: "transfer 3.5jt dari bank ridwan ke bank hanin", amount: "3500000", source: bankRidwan, destination: bankHanin },
+    { text: "topup ewallet 500rb dari bank", amount: "500000", source: bankRidwan, destination: ewalletRidwan },
+    { text: "transfer ke hanin 3.5jt dari bank ridwan", amount: "3500000", source: bankRidwan, destination: bankHanin, partner: true },
+    { text: "kirim ke istri 3.5jt", amount: "3500000", source: bankRidwan, destination: bankHanin, partner: true },
+    { text: "transfer ke istri 1jt dari bank", amount: "1000000", source: bankRidwan, destination: bankHanin, partner: true, cross: true },
+    { text: "transfer ke hanin 1jt dari bank", amount: "1000000", source: bankRidwan, destination: bankHanin, partner: true, cross: true },
+    { text: "transfer 1jt dari bank ke istri", amount: "1000000", source: bankRidwan, destination: bankHanin, partner: true, cross: true },
+    { text: "transfer 1jt dari bank ke ewallet hanin", amount: "1000000", source: bankRidwan, destination: ewalletHanin,
+      partner: true, cross: true, destinationName: "ewallet hanin" },
+    { text: "transfer 150rb dari ewallet hanin ke bank", amount: "150000", source: ewalletHanin, destination: bankRidwan },
+    { text: "tarik tunai 50rb dari bank ridwan", amount: "50000", source: bankRidwan, destination: cash },
+    { text: "tarik tunai 60rb dari bank rid", amount: "60000", source: bankRidwan, destination: cash },
+    { text: "tarik tunai 70rb dari bank rid", amount: "70000", source: bankRidwan, destination: cash, ambiguous: [bankRidwan, alternateBank] },
+    { text: "transfer ke mama 500rb dari bank", amount: "500000", source: bankRidwan, expense: true },
+    { text: "Beli americano 24ribu", amount: "24000", source: cash, expense: true },
+  ];
+  let current;
+  provider = (_model, body) => {
+    const context = JSON.parse(body.contents[0].parts[0].text);
+    assert.equal(context.pesan, current.text);
+    assert.deepEqual(context.pencatat, ["Ridwan", "Profil"]);
+    assert.deepEqual(context.pasangan, ["Hanin"]);
+    const available = current.cross ? personal : [...new Set([...all, ...(current.ambiguous ?? [])])];
+    assert.deepEqual(context.dompet_aktif, available.map(({ name, type }) => [name, type]));
+    for (const wallet of all) assert(!body.contents[0].parts[0].text.includes(wallet.id));
+    if (current.expense) return [{ ...draft[0], item: "Pengeluaran", amount: current.amount, wallet_type: current.source.type }];
+    if (current.partner) {
+      // The verified spouse branch should work even if Gemini supplies no wallet types.
+      return [{ item: "Pindah", amount: current.amount, type: "transfer" }];
+    }
+    return [{ item: "Pindah", amount: current.amount, type: "transfer",
+      from_wallet: current.source.type, to_wallet: current.destination.type }];
+  };
+  const scopes = [];
+  rpc = (_role, name, args) => {
+    const workspace_type = current.cross ? "personal" : "household";
+    if (name === "begin_telegram_input_in_workspace") {
+      assert.equal(args.p_first_name, "Ridwan");
+      assert.equal(args.p_workspace_type, current.cross ? "personal" : null);
+      return { status: "ready", claim_token: claimToken, wallet_context: {
+        workspace_type, wallets: current.cross ? personal : [...new Set([...all, ...(current.ambiguous ?? [])])],
+        sender_names: ["Profil"], partner_names: ["Hanin"], has_partner: true,
+      } };
+    }
+    assert.equal(name, "finish_telegram_input");
+    if (current.ambiguous) {
+      assert.deepEqual(args.p_transactions, []);
+      return { status: "empty", transactions: [] };
+    }
+    const [entry] = args.p_transactions;
+    assert.equal(entry.amount, current.amount);
+    const receipt = { ...budgetReceipt(entry, args.p_occurred_at), workspace_type,
+      workspace_name: current.cross ? "Pribadi" : "Rumah Tangga", wallet_id: current.source.id, wallet_name: current.source.name };
+    if (current.expense) {
+      assert.equal(entry.type, "expense");
+      assert.equal(entry.wallet_id, current.source.id);
+      return { status: "saved", transactions: [receipt] };
+    }
+    assert.equal(entry.type, "transfer");
+    assert.equal(entry.from_wallet_id, current.source.id);
+    assert.equal(entry.from_wallet, current.source.type);
+    assert.equal(entry.to_wallet, current.destination.type);
+    assert.equal(entry.to_wallet_name, current.destinationName);
+    if (current.cross) {
+      assert.equal(entry.target_spouse, true);
+      assert.equal(entry.to_wallet_id, undefined);
+    } else {
+      assert.equal(entry.target_spouse, undefined);
+      assert.equal(entry.to_wallet_id, current.destination.id);
+    }
+    scopes.push(workspace_type);
+    return { status: "saved", transactions: [{ ...receipt, category: "Transfer", can_move: false,
+      from_wallet_id: current.source.id, from_wallet_name: current.source.name, to_wallet_name: current.destination.name,
+      ...(current.cross ? { cross_direction: "out" } : { to_wallet_id: current.destination.id }) }] };
+  };
+
+  for (const [index, fixture] of fixtures.entries()) {
+    current = fixture;
+    const response = await webhook(telegramUpdate({ update_id: 120 + index, message: { message_id: 120 + index,
+      date: 1_795_727_600, from: { id: userId, is_bot: false, first_name: "Ridwan Putra" },
+      chat: { id: userId, type: "private" }, text: fixture.text + (fixture.cross ? " #pribadi" : "") } }));
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    if (fixture.ambiguous) {
+      assert.match(payload.text, /Dompet belum dapat dipilih/);
+      assert.match(payload.text, /Bank Ridwan/);
+      assert.match(payload.text, /Bank Ridho/);
+    } else if (fixture.expense) {
+      assert.match(payload.text, /Pengeluaran/);
+    } else {
+      assert.ok(payload.text.includes(fixture.source.name + " → " + fixture.destination.name), fixture.text);
+      if (fixture.cross) {
+        assert.match(payload.text, /\[Transfer Lintas Ruang\].*\[Pribadi\]/);
+        assert.match(payload.text, /Ruang: Pribadi kamu → Pribadi pasangan/);
+        assert.equal(payload.reply_markup, undefined);
+      } else {
+        assert.match(payload.text, /\[Transfer\]/);
+      }
+    }
+  }
+  assert.equal(providerCalls.length, fixtures.length);
+  assert.deepEqual(new Set(scopes), new Set(["personal", "household"]));
 });

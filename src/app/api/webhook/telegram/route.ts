@@ -33,6 +33,14 @@ import { getTelegramQuickReport, renderTelegramQuickReport } from "@/lib/telegra
 import { parseTelegramReportMonth } from "@/lib/telegram-report-date";
 import { getTelegramTemplates, telegramTemplateButton, useTelegramTemplate } from "@/lib/telegram-templates";
 import {
+  resolveTelegramCashFlowWallet,
+  resolveTelegramTransferWallets,
+  TelegramWalletChoiceError,
+  telegramSenderNames,
+  telegramTransferRecipient,
+  type TelegramNamedWallet,
+} from "@/lib/telegram-wallets";
+import {
   beginTelegramInput,
   deleteTelegramTransaction,
   finishTelegramInput,
@@ -82,6 +90,7 @@ const aiUnavailable = "Layanan AI sedang sibuk sementara. Silakan kirim ulang pe
 const processingFailed = "Permintaan belum dapat diproses. Periksa riwayat sebelum mencoba lagi.";
 const transactionTypeLabels = { income: "Pemasukan", expense: "Pengeluaran", transfer: "Transfer" };
 const transferHelp = "Tulis nominal dan dua dompet yang berbeda. Contoh: tarik tunai 500rb dari bank.";
+const linkedPartnerRequired = "Transfer ke pasangan memerlukan akun pasangan yang terhubung melalui ruang Rumah Tangga.";
 const templateUnavailable = "Template tidak tersedia untuk ruang aktif. Gunakan /ruang untuk beralih.";
 const maximumMessageLength = 4096;
 const receiptDate = new Intl.DateTimeFormat("id-ID", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Jakarta" });
@@ -111,8 +120,10 @@ function transactionMessage(transactions: TransactionReceipt[]) {
     if (entry.type === "transfer") {
       const amount = formatRupiah(entry.amount).replace(/\s/g, "");
       const workspace = displayText(entry.workspace_name.replace(/\s+/g, " ").trim(), 48);
-      const heading = `Tercatat! [Transfer] - ${amount} [${workspace}]\n`;
-      const dateLine = `\nTanggal: ${date}`;
+      const heading = `Tercatat! [${entry.cross_direction ? "Transfer Lintas Ruang" : "Transfer"}] - ${amount} [${workspace}]\n`;
+      const roomLine = entry.cross_direction === "out" ? "\nRuang: Pribadi kamu → Pribadi pasangan"
+        : entry.cross_direction === "in" ? "\nRuang: Pribadi pasangan → Pribadi kamu" : "";
+      const dateLine = `${roomLine}\nTanggal: ${date}`;
       const walletBudget = Math.floor((lineBudget - heading.length - dateLine.length - 3) / 2);
       const source = displayText(entry.from_wallet_name.replace(/\s+/g, " ").trim(), walletBudget);
       const destination = displayText(entry.to_wallet_name.replace(/\s+/g, " ").trim(), walletBudget);
@@ -128,8 +139,9 @@ function transactionMessage(transactions: TransactionReceipt[]) {
     const walletLabel = displayText(wallet, Math.max(Math.floor(labelBudget / 2), labelBudget - item.length));
     return `Tercatat! ${displayText(item, labelBudget - walletLabel.length)}${details}${walletLabel}${dateLine}`;
   });
-  const keyboard: TelegramInlineKeyboard = transactions.flatMap(({ id, type, workspace_type, can_move }) => {
-    if (type === "transfer") return [[{ text: "Hapus", callback_data: `delete:${id}` }]];
+  const keyboard: TelegramInlineKeyboard = transactions.flatMap((entry) => {
+    const { id, type, workspace_type, can_move } = entry;
+    if (type === "transfer") return entry.cross_direction ? [] : [[{ text: "Hapus", callback_data: `delete:${id}` }]];
     const nextType = type === "income" ? "expense" : "income";
     const nextWorkspace = workspace_type === "personal" ? "household" : "personal";
     return [
@@ -166,7 +178,13 @@ async function replyWithTransactions(userId: number, transactions: TransactionRe
       logTelegramFailure("[telegram] receipt send failed", "send_receipt", error);
     }
   }
-  return reply(userId, text, keyboard);
+  return reply(userId, text, keyboard.length ? keyboard : undefined);
+}
+
+function walletChoices(userId: number, wallets: TelegramNamedWallet[]) {
+  const options = wallets.slice(0, 16).map(({ name }) => "• " + displayText(name.replace(/\s+/g, " ").trim(), 80));
+  const text = "Dompet belum dapat dipilih. Kirim ulang dengan nama dompet yang lengkap.";
+  return reply(userId, options.length ? text + "\n\nDompet aktif:\n" + options.join("\n") : text);
 }
 
 function workspaceStatus(workspaceType: WorkspaceType) {
@@ -187,7 +205,7 @@ async function handleWorkspaceCommand(userId: number, workspaceType: WorkspaceTy
 
 function replyQuickMenu(userId: number, help = false) {
   const menu = "Akses cepat DompetBareng\nPilih menu di bawah. Gunakan tag #pribadi atau #rt pada perintah untuk memilih ruang.";
-  const examples = "\n\nContoh pemasukan: gaji 5jt bank atau +500rb bonus #rt.\nTanggal lampau: bensin 50rb 15/11/2026 atau makan 25rb kemarin.\nTransfer antar-dompet: tarik tunai 500rb dari bank.\nGunakan /template untuk mencatat transaksi rutin dengan satu ketukan.";
+  const examples = "\n\nContoh pemasukan: gaji 5jt bank atau +500rb bonus #rt.\nTanggal lampau: bensin 50rb 15/11/2026 atau makan 25rb kemarin.\nTransfer antar-dompet: transfer 3.5jt bank ridwan ke bank hanin, tarik tunai 500rb dari bank, atau topup ewallet 300rb dari bank.\nGunakan /template untuk mencatat transaksi rutin dengan satu ketukan.";
   return reply(userId, menu + (help ? examples : ""), quickMenu);
 }
 
@@ -384,29 +402,58 @@ async function handleInput(
     const occurredAt = Number.isFinite(sentAt.getTime()) ? sentAt : new Date();
     const referenceDate = currentTransactionDate(occurredAt);
     const explicitDates = readExplicitTransactionDates(parsedText, referenceDate);
+    const walletContext = claim.wallet_context && {
+      ...claim.wallet_context,
+      sender_names: telegramSenderNames(claim.wallet_context.sender_names, message.firstName),
+    };
+    const recipient = walletContext && (!forcedType || forcedType === "transfer")
+      ? telegramTransferRecipient(parsedText, walletContext) : undefined;
+    const partnerTransfer = recipient === "partner";
+    const resolvedType = forcedType ?? (partnerTransfer ? "transfer" : recipient === "outside" ? "expense" : undefined);
+    if (recipient === "unlinked_partner") {
+      await finishTelegramInput(message, claimToken, [], message.text ?? null, occurredAt.toISOString());
+      claimToken = undefined;
+      return reply(message.userId, linkedPartnerRequired);
+    }
     let incompleteTransfer = false;
+    let walletsToChoose: TelegramNamedWallet[] | undefined;
     let drafts: TelegramTransactionDraft[];
     try {
       stage = "download_image";
       const image = message.photo ? await downloadTelegramImage(message.photo) : undefined;
       stage = "gemini_extract";
       const predictions = await parseTransactions({
-        telegram: true, text: parsedText, image, existing: claim.existing, forcedType, referenceDate,
-        expectsTransfer: expectsTelegramTransfer(parsedText),
+        telegram: true, text: parsedText, image, existing: claim.existing, forcedType: resolvedType, referenceDate,
+        expectsTransfer: expectsTelegramTransfer(parsedText), walletContext, partnerTransfer,
       });
       stage = "normalize_drafts";
       drafts = predictions.map(({ transaction_date: extractedDate, ...draft }) => {
-        if (draft.type === "transfer" && !hasTelegramTransferWallets(parsedText, draft.from_wallet, draft.to_wallet, predictions.length === 1)) {
-          throw new InvalidTelegramTransferError();
-        }
         const explicitDate = explicitDates.find((date) => date === extractedDate) ?? explicitDates[0];
         const date = explicitDate ?? (image ? extractedDate : undefined);
         const cleanType = readTelegramTransactionType(readTelegramWorkspaceTags(draft.item).text);
         const item = stripTransactionDates(cleanType.text ?? "") || transactionTypeLabels[draft.type];
-        return { ...draft, item, ...(date && { occurred_at: date }) };
+        const occurred = date ? { occurred_at: date } : {};
+        if (draft.type === "transfer") {
+          if (recipient === "outside") throw new InvalidTelegramTransferError();
+          if (walletContext) {
+            const wallets = resolveTelegramTransferWallets(walletContext, parsedText, partnerTransfer, draft, predictions.length === 1);
+            return { type: "transfer", amount: draft.amount, item, ...occurred, ...wallets,
+              ...("target_spouse" in wallets && walletContext.sender_names[0] && { sender_name: walletContext.sender_names[0] }) };
+          }
+          if (!hasTelegramTransferWallets(parsedText, draft.from_wallet, draft.to_wallet, predictions.length === 1)) {
+            throw new InvalidTelegramTransferError();
+          }
+          return { ...draft, item, ...occurred };
+        }
+
+        const { wallet_name: hint, ...flow } = draft;
+        const wallet = walletContext && resolveTelegramCashFlowWallet(walletContext, flow.wallet_type, parsedText, hint,
+          Boolean(claim.existing && claim.existing.wallet_type === flow.wallet_type), predictions.length === 1);
+        return { ...flow, item, ...occurred, ...(wallet && { wallet_id: wallet.id, wallet_type: wallet.type }) };
       });
     } catch (error) {
       if (error instanceof InvalidTelegramTransferError) incompleteTransfer = true;
+      else if (error instanceof TelegramWalletChoiceError) walletsToChoose = error.wallets;
       else if (!(error instanceof TelegramImageInputError)) throw error;
       drafts = [];
     }
@@ -427,8 +474,13 @@ async function handleInput(
       case "edited":
         return await replyWithTransactions(message.userId, result.transactions);
       case "invalid_transfer":
-        return reply(message.userId, transferHelp);
+        return reply(message.userId, partnerTransfer ? "Transfer ke pasangan belum dapat dicatat. Pastikan dompet tujuan aktif dan dapat dipilih." : transferHelp);
+      case "partner_unavailable":
+        return reply(message.userId, "Ruang Pribadi pasangan belum tersedia. Pastikan pasangan sudah terhubung melalui ruang Rumah Tangga.");
+      case "invalid_wallet":
+        return walletChoices(message.userId, walletContext?.wallets ?? []);
       case "empty":
+        if (walletsToChoose) return walletChoices(message.userId, walletsToChoose);
         return reply(message.userId, incompleteTransfer ? transferHelp : claim.existing
           ? "Koreksi belum terbaca. Balas pesan koreksi dengan perubahan yang ingin disimpan."
           : "Transaksi belum terbaca. Kirim teks dengan nominal atau foto struk yang jelas.");
@@ -473,6 +525,7 @@ export async function POST(request: Request) {
         hashTelegramLinkToken(command.token),
         command.userId,
         command.messageId,
+        command.firstName,
       );
       if (result === "duplicate") return emptyResponse();
       if (result === "linked" || result === "already_linked") {

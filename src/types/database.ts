@@ -105,11 +105,13 @@ export type CashFlowDashboardTransaction = LedgerEntry & CashFlow & { wallet_nam
 export type TransferEntry = LedgerEntry & {
   type: "transfer";
   category: "Transfer";
-  from_wallet_id: string;
   from_wallet_name: string;
-  to_wallet_id: string;
   to_wallet_name: string;
-};
+} & (
+  | { cross_direction?: never; from_wallet_id: string; to_wallet_id: string }
+  | { cross_direction: "out"; from_wallet_id: string; to_wallet_id: null }
+  | { cross_direction: "in"; from_wallet_id: null; to_wallet_id: string }
+);
 
 export type DashboardTransaction = CashFlowDashboardTransaction | TransferEntry;
 

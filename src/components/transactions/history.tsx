@@ -241,6 +241,8 @@ export function TransactionHistoryView({ initialHistory, initialFilters, sharedR
           {history.transactions.length ? history.transactions.map((transaction) => {
             const incoming = transaction.type === "income";
             const transfer = transaction.type === "transfer";
+            const crossRoom = transfer && Boolean(transaction.cross_direction);
+            const category = crossRoom ? "Transfer Lintas Ruang" : transaction.category;
             const DirectionIcon = transfer ? ArrowLeftRight : incoming ? ArrowDownLeft : ArrowUpRight;
             const directionStyle = transfer ? styles.transferIcon : incoming ? styles.incomeIcon : styles.expenseIcon;
             const amountColor = transfer ? styles.transferAmount : incoming ? styles.incomeAmount : styles.expenseAmount;
@@ -251,18 +253,18 @@ export function TransactionHistoryView({ initialHistory, initialFilters, sharedR
                 <div className={styles.rowCopy}>
                   <p className={styles.item}>{transaction.item}</p>
                   <p className={styles.meta}>
-                    {transfer ? `${transaction.from_wallet_name} → ${transaction.to_wallet_name}${transaction.item === "Transfer" ? "" : " · Transfer"}` : `${transaction.wallet_name} · ${transaction.category}`}
+                    {transfer ? `${transaction.from_wallet_name} → ${transaction.to_wallet_name}${transaction.item === category ? "" : ` · ${category}`}` : `${transaction.wallet_name} · ${category}`}
                   </p>
                   <p className={styles.meta}>
                     <time dateTime={transaction.occurred_at}>{formatDate(transaction.occurred_at)}</time>
-                    {" · "}<span className={styles.recorder}>{transaction.recorded_by === "self" ? "Anda" : "Pasangan"}</span>
+                    {!crossRoom && <> · <span className={styles.recorder}>{transaction.recorded_by === "self" ? "Anda" : "Pasangan"}</span></>}
                   </p>
                 </div>
                 <div className={styles.rowActions}>
                   <DashboardAmount className={`${styles.amount} ${amountColor}`} value={transaction.type === "expense" ? -amount : amount} showPlus={incoming} />
-                  {transaction.recorded_by === "self" && (transfer ? (
-                    <TransferDelete id={transaction.id} workspaceId={workspaceId} disabled={loading} onCommitted={committed} />
-                  ) : <button className={styles.neutralButton} type="button" disabled={loading} onClick={() => setEditing(transaction)}>Edit</button>)}
+                  {transaction.recorded_by === "self" && (transfer
+                    ? !crossRoom && <TransferDelete id={transaction.id} workspaceId={workspaceId} disabled={loading} onCommitted={committed} />
+                    : <button className={styles.neutralButton} type="button" disabled={loading} onClick={() => setEditing(transaction)}>Edit</button>)}
                 </div>
               </li>
             );

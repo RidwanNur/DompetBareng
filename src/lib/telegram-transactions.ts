@@ -3,22 +3,27 @@ import "server-only";
 import type { TelegramTransferDraft } from "@/lib/gemini";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { TelegramCallError, telegramRpcError } from "@/lib/telegram-diagnostics";
+import type { TelegramWalletContext } from "@/lib/telegram-wallets";
 import { isUuid } from "@/lib/workspaces";
-import type { Rupiah, TransactionDraft, WorkspaceType } from "@/types/database";
+import { WALLET_TYPES, type Rupiah, type TransactionDraft, type WorkspaceType } from "@/types/database";
 
 type TelegramInput = {
   userId: number;
   messageId: number;
   updateId?: number;
+  firstName?: string;
   replyToPromptId?: number;
   workspaceType?: WorkspaceType;
 };
 
 type InputClaim =
-  | { status: "ready"; claim_token: string; existing?: TransactionDraft }
+  | { status: "ready"; claim_token: string; existing?: TransactionDraft & { wallet_id?: string }; wallet_context?: TelegramWalletContext }
   | { status: "unlinked" | "duplicate" | "busy" | "rate_limited" | "not_found" | "workspace_unavailable" };
 
-export type TelegramTransactionDraft = (TransactionDraft | TelegramTransferDraft) & { occurred_at?: string };
+export type TelegramTransactionDraft = (
+  (TransactionDraft & { wallet_id?: string }) |
+  (TelegramTransferDraft & { from_wallet_id?: string; to_wallet_id?: string; target_spouse?: true; sender_name?: string })
+) & { occurred_at?: string };
 
 type TransactionReceiptDetails = {
   id: string;
@@ -38,20 +43,48 @@ export type TransactionReceipt = TransactionReceiptDetails & (
   | {
     type: "transfer";
     can_move: false;
-    from_wallet_id: string;
+    cross_direction?: "out" | "in";
+    from_wallet_id?: string | null;
     from_wallet_name: string;
-    to_wallet_id: string;
+    to_wallet_id?: string | null;
     to_wallet_name: string;
   }
 );
 
 type InputResult = {
-  status: "saved" | "edited" | "empty" | "obsolete" | "not_found" | "invalid_transfer";
+  status: "saved" | "edited" | "empty" | "obsolete" | "not_found" | "invalid_transfer" | "invalid_wallet" | "partner_unavailable";
   transactions: TransactionReceipt[];
 };
 
 function inputKey({ userId, messageId }: TelegramInput) {
   return { p_telegram_user_id: userId, p_telegram_message_id: messageId };
+}
+
+function readWalletContext(value: unknown): TelegramWalletContext | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new TelegramCallError("Konteks dompet Telegram tidak valid.", "TELEGRAM_WALLET_CONTEXT_INVALID");
+  }
+  const { workspace_type, wallets, sender_names, partner_names, has_partner } = value as Record<string, unknown>;
+  const isName = (name: unknown): name is string => typeof name === "string" && Boolean(name.trim());
+  if ((workspace_type !== "personal" && workspace_type !== "household") ||
+    !Array.isArray(sender_names) || !sender_names.every(isName) ||
+    !Array.isArray(partner_names) || !partner_names.every(isName) ||
+    typeof has_partner !== "boolean" || !Array.isArray(wallets)) {
+    throw new TelegramCallError("Konteks dompet Telegram tidak valid.", "TELEGRAM_WALLET_CONTEXT_INVALID");
+  }
+  const namedWallets = (wallets as unknown[]).map((wallet) => {
+    if (typeof wallet !== "object" || wallet === null) {
+      throw new TelegramCallError("Konteks dompet Telegram tidak valid.", "TELEGRAM_WALLET_CONTEXT_INVALID");
+    }
+    const { id, name, type } = wallet as Record<string, unknown>;
+    const walletType = WALLET_TYPES.find((kind) => type === kind);
+    if (!isUuid(id) || !isName(name) || !walletType) {
+      throw new TelegramCallError("Konteks dompet Telegram tidak valid.", "TELEGRAM_WALLET_CONTEXT_INVALID");
+    }
+    return { id, name, type: walletType };
+  });
+  return { workspace_type, wallets: namedWallets, sender_names, partner_names, has_partner };
 }
 
 export async function beginTelegramInput(input: TelegramInput, dailyLimit: number): Promise<InputClaim> {
@@ -61,10 +94,12 @@ export async function beginTelegramInput(input: TelegramInput, dailyLimit: numbe
     p_workspace_type: input.workspaceType ?? null,
     p_daily_limit: dailyLimit,
     p_update_id: input.updateId ?? null,
+    ...(input.firstName && { p_first_name: input.firstName }),
   });
   if (error) throw telegramRpcError("begin_telegram_input_in_workspace", error);
   if (data?.status === "ready" && typeof data.claim_token === "string") {
-    return { status: "ready", claim_token: data.claim_token, existing: data.existing ?? undefined };
+    return { status: "ready", claim_token: data.claim_token, existing: data.existing ?? undefined,
+      wallet_context: readWalletContext(data.wallet_context) };
   }
   if (["unlinked", "duplicate", "busy", "rate_limited", "not_found", "workspace_unavailable"].includes(data?.status)) return data;
   throw new TelegramCallError("Respons klaim Telegram tidak valid.", "TELEGRAM_CLAIM_INVALID");
@@ -88,9 +123,11 @@ export function isTelegramTransactionReceipt(value: unknown): value is Transacti
   );
   if (!validDetails) return false;
   if (receipt.type === "transfer") {
-    return receipt.can_move === false && isUuid(receipt.from_wallet_id) && isUuid(receipt.to_wallet_id) &&
-      receipt.from_wallet_id !== receipt.to_wallet_id && typeof receipt.from_wallet_name === "string" &&
-      typeof receipt.to_wallet_name === "string";
+    if (receipt.can_move !== false || typeof receipt.from_wallet_name !== "string" || typeof receipt.to_wallet_name !== "string") return false;
+    if (receipt.cross_direction === "out") return isUuid(receipt.from_wallet_id) && receipt.to_wallet_id == null;
+    if (receipt.cross_direction === "in") return receipt.from_wallet_id == null && isUuid(receipt.to_wallet_id);
+    return receipt.cross_direction == null && isUuid(receipt.from_wallet_id) && isUuid(receipt.to_wallet_id) &&
+      receipt.from_wallet_id !== receipt.to_wallet_id;
   }
   return receipt.type === "income" || receipt.type === "expense";
 }
@@ -111,7 +148,7 @@ export async function finishTelegramInput(
   });
   if (error) throw telegramRpcError("finish_telegram_input", error);
   if (
-    !["saved", "edited", "empty", "obsolete", "not_found", "invalid_transfer"].includes(data?.status) ||
+    !["saved", "edited", "empty", "obsolete", "not_found", "invalid_transfer", "invalid_wallet", "partner_unavailable"].includes(data?.status) ||
     !Array.isArray(data.transactions)
   ) {
     throw new TelegramCallError("Status penyimpanan Telegram tidak valid.", "TELEGRAM_SAVE_RESULT_INVALID", "validate_receipt");

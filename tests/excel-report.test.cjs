@@ -186,6 +186,24 @@ test("an empty month opens and contains no invalid cash flow or subtotal formula
   summary.eachRow((row) => row.eachCell((cell) => assert.notEqual(cell.type, 10, `Excel error in ${cell.address}`)));
 });
 
+test("a private-room transfer from a partner stays separate from income and expenses in the export", async () => {
+  const data = {
+    ...fixture("personal"), previous_month: null, analysis_narrative: null,
+    total_income: "0", total_expense: "0", net_cash_flow: "0", total_transfer: "1000000",
+    transactions: [{
+      id: uuid(10), date: "2026-11-02", type: "transfer", category: "Transfer",
+      item: "Transfer dari Pasangan", wallet_name: "Pribadi pasangan → Bank lokal", amount: "1000000",
+    }],
+  };
+  const { buffer } = await buildMonthlyExcelBuffer(data, printedAt);
+  const [summary, detail] = (await readWorkbook(buffer)).worksheets;
+  assert.equal(detail.getCell("C5").value, "Transfer");
+  assert.equal(detail.getCell("F5").value, data.transactions[0].wallet_name);
+  assert.equal(matchingRows(summary, "Total Pemasukan")[0].getCell(2).result, 0);
+  assert.equal(matchingRows(summary, "Total Pengeluaran")[0].getCell(2).result, 0);
+  assert.equal(matchingRows(summary, "Total Transfer Internal")[0].getCell(2).result, 1_000_000);
+});
+
 test("the authenticated export endpoint streams a private XLSX and checks membership through the user client", async () => {
   const response = await GET(exportRequest());
   assert.equal(response.status, 200);

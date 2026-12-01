@@ -98,6 +98,12 @@ function readPrivateMessage(update: unknown) {
   return userId !== null && isPositiveInteger(messageId) ? { message, messageId, userId } : null;
 }
 
+function senderFirstName(from: unknown) {
+  if (!isRecord(from) || typeof from.first_name !== "string") return undefined;
+  const name = from.first_name.trim().split(/\s+/, 1)[0].normalize("NFKC");
+  return /^[\p{L}][\p{L}\p{M}\p{N}'’-]{0,63}$/u.test(name) ? name : undefined;
+}
+
 export function readTelegramLinkCommand(update: unknown) {
   const envelope = readPrivateMessage(update);
   if (!envelope || typeof envelope.message.text !== "string") {
@@ -105,7 +111,7 @@ export function readTelegramLinkCommand(update: unknown) {
   }
 
   const token = /^\/start ([A-Za-z0-9_-]{1,64})$/.exec(envelope.message.text)?.[1];
-  return token ? { token, messageId: envelope.messageId, userId: envelope.userId } : null;
+  return token ? { token, messageId: envelope.messageId, userId: envelope.userId, firstName: senderFirstName(envelope.message.from) } : null;
 }
 
 function matchesBotAlias(alias: string | undefined) {
@@ -293,10 +299,11 @@ export function readTelegramMessage(update: unknown) {
       ? message.caption
       : undefined;
   const replyToPromptId = editPromptId(message.reply_to_message);
+  const firstName = senderFirstName(message.from);
   const updateId = isRecord(update) && typeof update.update_id === "number" &&
     Number.isSafeInteger(update.update_id) && update.update_id >= 0 ? update.update_id : undefined;
 
-  return text?.trim() || photo ? { userId, messageId, updateId, date, text, photo, replyToPromptId } : null;
+  return text?.trim() || photo ? { userId, messageId, updateId, date, text, photo, replyToPromptId, firstName } : null;
 }
 
 const transactionIdPattern =

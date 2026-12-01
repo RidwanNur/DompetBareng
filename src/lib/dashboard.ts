@@ -51,13 +51,21 @@ export function readLedgerEntry(value: unknown): DashboardTransaction {
 
   const entry = { id, item, amount, occurred_at, recorded_by } as const;
   if (type === "transfer" && category === "Transfer") {
-    const { from_wallet_id, to_wallet_id, from_wallet_name, to_wallet_name } = value;
-    if (
-      !isUuid(from_wallet_id) || !isUuid(to_wallet_id) || from_wallet_id === to_wallet_id ||
-      typeof from_wallet_name !== "string" || !from_wallet_name.trim() ||
-      typeof to_wallet_name !== "string" || !to_wallet_name.trim()
-    ) throw new Error(unreadableSummary);
-    return { ...entry, type, category, from_wallet_id, to_wallet_id, from_wallet_name, to_wallet_name };
+    const { from_wallet_id, to_wallet_id, from_wallet_name, to_wallet_name, cross_direction } = value;
+    if (typeof from_wallet_name !== "string" || !from_wallet_name.trim() ||
+        typeof to_wallet_name !== "string" || !to_wallet_name.trim()) throw new Error(unreadableSummary);
+
+    const transfer = { ...entry, type, category, from_wallet_name, to_wallet_name } as const;
+    if (cross_direction === "out" && isUuid(from_wallet_id) && to_wallet_id == null) {
+      return { ...transfer, cross_direction, from_wallet_id, to_wallet_id: null };
+    }
+    if (cross_direction === "in" && from_wallet_id == null && isUuid(to_wallet_id)) {
+      return { ...transfer, cross_direction, from_wallet_id: null, to_wallet_id };
+    }
+    if (cross_direction == null && isUuid(from_wallet_id) && isUuid(to_wallet_id) && from_wallet_id !== to_wallet_id) {
+      return { ...transfer, from_wallet_id, to_wallet_id };
+    }
+    throw new Error(unreadableSummary);
   }
   if (typeof wallet_name !== "string" || !wallet_name.trim()) throw new Error(unreadableSummary);
   const transaction = { ...entry, wallet_name };
